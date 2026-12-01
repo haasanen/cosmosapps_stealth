@@ -1030,12 +1030,21 @@ class RedditOfficialSource @Inject constructor(
                 if (attempt < SSR_RETRIES - 1) delay(SSR_RETRY_BASE_MS * (1L shl attempt))
                 continue
             }
-            val solved = solveJsChallenge(body, url)
-            if (solved != null) {
-                FeedDebug.log("fetchPage: JS challenge solved len=${solved.length} url=$url")
-                return solved
-            }
-            if (parseJsChallenge(body) == null) {
+            val isChallenge = parseJsChallenge(body) != null
+            if (isChallenge) {
+                // 2.5.114: real browsers always carry reddit.com trust cookies at
+                // resubmit time (root GET measured issuing edgebucket); the app used
+                // to resubmit with an empty jar. The solved resubmit outcome rotates
+                // on this exit — measured 2026-12-01: 189 KB block page at 01:44 UTC
+                // vs the real 698 KB page at 02:20 UTC — so this hop is browser-flow
+                // parity, paid only when a challenge actually appears.
+                warmSessionIfNeeded()
+                val solved = solveJsChallenge(body, url)
+                if (solved != null) {
+                    FeedDebug.log("fetchPage: JS challenge solved len=${solved.length} url=$url")
+                    return solved
+                }
+            } else {
                 // Accepting this page as the real thing is an assumption: a
                 // suspiciously SMALL page is how the 2026-09-03 block masqueraded
                 // as an "empty feed", so any small acceptance must be on record.
@@ -1052,6 +1061,30 @@ class RedditOfficialSource @Inject constructor(
         if (lastWasBlock) throw CfBlockException()
         throw IOException("Reddit.com did not return a usable page ($lastError). Please try again.")
     }
+    // Scope matches the in-memory RedditCookieJar exactly: one root warm-up per
+    // process; the trust cookies it earns live for the same lifetime.
+    @Volatile
+    private var sessionWarmed = false
+
+    /**
+     * Fetches reddit.com once so the shared cookie jar carries the trust cookies
+     * (edgebucket measured from a bare root GET) that real browsers always carry
+     * at resubmit time. Measured 2026-12-01 on the owner exit: the detail-page
+     * challenge RESUBMIT rotates between the 189 KB "blocked by network security"
+     * page (01:44 UTC, even after a warm hop) and the real 698 KB page (02:20 UTC,
+     * cold AND warm jars) — this hop is the browser-flow parity move, not a
+     * guaranteed cure. The body is discarded; if the root itself is gated, the
+     * solve proceeds unchanged (this can only help).
+     */
+    private suspend fun warmSessionIfNeeded() {
+        if (sessionWarmed) return
+        sessionWarmed = true
+        val len = runCatching { doGet("https://www.reddit.com/", "GET", forPartial = false)?.length }
+            .onFailure { FeedDebug.logException("warm session: root GET failed", it) }
+            .getOrNull()
+        FeedDebug.log("warm session: root ${if (len == null) "FAILED" else "ok len=$len"}")
+    }
+
     /**
      * If [body] is a JS challenge page, solves it over plain HTTP (doubled-literal solution
      * + form token) and returns the real page; otherwise returns null.

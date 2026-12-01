@@ -254,9 +254,93 @@ class RedditOfficialSourceTest {
             "7afd7253fec22262ff1c52b1703fe9ecf08f0e9fddfe02909c3e939334c182a7",
             resubmit.queryParameter("jsc_token")
         )
-        // The old field name must NOT be sent for the live-format page.
+        // The old field name must NOT be sent for the legacy challenge format.
         assertNull("token= is only for the legacy challenge format", resubmit.queryParameter("token"))
         assertEquals("", resubmit.queryParameter("jsc_orig_r"))
+    }
+
+    @Test
+    fun `challenge warms reddit root once before the resubmit, clean pages never warm`() = runBlocking {
+        // 2.5.114: browser-flow parity — real browsers always carry reddit.com
+        // trust cookies (root GET measured issuing edgebucket) at resubmit time;
+        // the app used to resubmit with an empty jar. The block state on this exit
+        // rotates (2026-12-01: 189 KB block page at 01:44 UTC vs the real 698 KB
+        // page at 02:20 UTC), so this test pins the ORDER the app must follow:
+        // stub -> one warm -> resubmit, fired exactly once, and never at all for
+        // pages that were never challenged.
+        //
+        // Self-contained recorder (the shared buildSourceWith has a deliberate
+        // first-body-forever quirk relied on elsewhere, so nothing is shared):
+        // records EVERY request in order and captures the caller stack of each
+        // root-warm request for a precise failure message.
+        requestedUrls.clear()
+        resubmits.clear()
+        var first = true
+        val warmStacks = mutableListOf<String>()
+        val stub = Interceptor { chain ->
+            val req = chain.request()
+            val url = req.url
+            val isResubmit = url.queryParameter("js_challenge") == "1"
+            when {
+                isResubmit -> {
+                    resubmits += url
+                    requestedUrls += url.toString()
+                    okResponse(req, loadFixtureBytes("ra_android_p1.html"))
+                }
+                first -> {
+                    first = false
+                    requestedUrls += url.toString()
+                    okResponse(req, loadFixtureBytes("ch_js_challenge_live.html"))
+                }
+                else -> okResponse(req, loadFixtureBytes(fixtureFor(url))) // fixtureFor records
+            }.also {
+                if (url.toString() == "https://www.reddit.com/") {
+                    warmStacks += Exception().stackTrace
+                        .filter { it.fileName != null && it.fileName.startsWith("RedditOfficialSource") }
+                        .take(6)
+                        .joinToString("<-") { e -> "${e.methodName}:${e.lineNumber}" }
+                }
+            }
+        }
+        val challengeSource = RedditOfficialSource(
+            OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).addInterceptor(stub).build(),
+            NetworkModule.provideRedditMoshi(), Dispatchers.Default
+        )
+        val listing = challengeSource.getSubreddit("Android", Sort.HOT, null, null)
+        assertTrue("expected posts after warming + solving",
+            listing.data.children.filterIsInstance<PostChild>().isNotEmpty())
+
+        val reqs = requestedUrls.joinToString(" | ")
+        val stacks = warmStacks.joinToString(" === ")
+        assertEquals("root must be warmed exactly once; requested=$reqs warmStacks=$stacks",
+            1, requestedUrls.count { it == "https://www.reddit.com/" })
+        val rootIdx = requestedUrls.indexOf("https://www.reddit.com/")
+        val resubmitIdx = requestedUrls.indexOfFirst { it.contains("js_challenge=1") }
+        assertTrue("warm must follow the stub and precede the resubmit (root=$rootIdx resubmit=$resubmitIdx)",
+            rootIdx > 0 && rootIdx < resubmitIdx)
+
+        // A clean first page must not pay for the warm-up at all.
+        requestedUrls.clear()
+        resubmits.clear()
+        var firstClean = true
+        val stubClean = Interceptor { chain ->
+            val req = chain.request()
+            val url = req.url
+            if (firstClean) {
+                firstClean = false
+                requestedUrls += url.toString()
+                okResponse(req, loadFixtureBytes("ra_android_p1.html"))
+            } else {
+                okResponse(req, loadFixtureBytes(fixtureFor(url))) // fixtureFor records
+            }
+        }
+        val cleanSource = RedditOfficialSource(
+            OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).addInterceptor(stubClean).build(),
+            NetworkModule.provideRedditMoshi(), Dispatchers.Default
+        )
+        cleanSource.getSubreddit("Android", Sort.HOT, null, null)
+        assertEquals("no warm request on an unchallenged page; requested=${requestedUrls.joinToString(" | ")}",
+            0, requestedUrls.count { it == "https://www.reddit.com/" })
     }
 
     //endregion
