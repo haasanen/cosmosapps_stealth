@@ -119,15 +119,19 @@ object NetworkModule {
             .build()
     }
 
+    @Provides
+    @Singleton
+    fun provideRedditCookieJar(): RedditCookieJar = RedditCookieJar()
+
     @RedditScrapOkHttp
     @Provides
     @Singleton
-    fun provideRedditScrapOkHttpClient(): OkHttpClient {
+    fun provideRedditScrapOkHttpClient(jar: RedditCookieJar): OkHttpClient {
         return OkHttpClient.Builder()
             .connectTimeout(TIMEOUT.first, TIMEOUT.second)
             .readTimeout(TIMEOUT.first, TIMEOUT.second)
             .writeTimeout(TIMEOUT.first, TIMEOUT.second)
-            .cookieJar(RedditCookieJar())
+            .cookieJar(jar)
             .build()
     }
 

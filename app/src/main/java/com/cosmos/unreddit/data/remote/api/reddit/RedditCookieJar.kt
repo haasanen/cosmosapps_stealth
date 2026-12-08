@@ -68,5 +68,44 @@ class RedditCookieJar : CookieJar {
             .path("/")
             .secure()
             .build()
+
+        /**
+         * Build cookies from a CookieManager request-header view
+         * (`name=value; name2=value2`) — the pre-API-27 fallback path. The
+         * attributeless header view loses HttpOnly/expiry, so the reflected
+         * `WebView.getCookies` path is preferred; this keeps the same replay
+         * contract (both reddit hosts, apex domain, secure). Pure + tested.
+         */
+        fun parseCookieHeader(header: String): List<Cookie> =
+            header.split(";")
+                .map { it.trim() }
+                .filter { it.contains("=") }
+                .mapNotNull { pair ->
+                    val name = pair.substringBefore('=').trim()
+                    val value = pair.substringAfter('=').trim()
+                    if (name.isEmpty()) return@mapNotNull null
+                    runCatching {
+                        Cookie.Builder()
+                            .name(name)
+                            .value(value)
+                            .domain("reddit.com")
+                            .path("/")
+                            .secure()
+                            .build()
+                    }.getOrNull()
+                }
+
+        /**
+         * Seed [cookies] into this jar for BOTH reddit hosts: the WebView
+         * grants were observed under `www.reddit.com` (host-only) and
+         * `.reddit.com` (domain-wide), and this jar stores cookies keyed by
+         * the host that SET them, so replaying against both keys covers
+         * whichever the native request then addresses.
+         */
+        fun replayInto(jar: CookieJar, cookies: List<Cookie>) {
+            if (cookies.isEmpty()) return
+            jar.saveFromResponse(HttpUrl.Builder().scheme("https").host("www.reddit.com").build(), cookies)
+            jar.saveFromResponse(HttpUrl.Builder().scheme("https").host("reddit.com").build(), cookies)
+        }
     }
 }

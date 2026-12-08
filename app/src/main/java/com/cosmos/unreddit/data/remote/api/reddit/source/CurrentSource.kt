@@ -17,12 +17,12 @@ import javax.inject.Singleton
  * [RedditOfficialSource] and exists only so the repositories and paging
  * datasources keep one injection point.
  *
- * Note: global and in-subreddit SEARCH are handed off to the user's browser
- * (ui/search/SearchFragment, util/SearchWebUrls — measured 2026-11-27:
- * reddit's search gate 403-blocks the system WebView's Chromium transport
- * fingerprint; see SearchWebUrls' header comment); the search* methods here
- * serve the remaining native lanes (e.g. user search) against the same
- * official source.
+ * Search (global and in-subreddit) is served NATIVELY through the methods
+ * below: the fetch rides reddit's "prove your humanity" challenge inside the
+ * app when the gate demands it (ChallengeSession via SearchChallengePortal,
+ * grant mechanics in util/SearchGate), which replaced both the 2.5.104
+ * WebView era and the 2.5.110 browser-handoff interim — no browser opens and
+ * the results render as native cards.
  */
 @Singleton
 class CurrentSource @Inject constructor(

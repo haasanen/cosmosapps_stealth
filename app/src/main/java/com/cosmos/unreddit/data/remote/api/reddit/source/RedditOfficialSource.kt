@@ -23,6 +23,8 @@ import com.cosmos.unreddit.di.DispatchersModule.IoDispatcher
 import com.cosmos.unreddit.di.NetworkModule.RedditMoshi
 import com.cosmos.unreddit.di.NetworkModule.RedditScrapOkHttp
 import com.cosmos.unreddit.util.DecorativeTitles
+import com.cosmos.unreddit.util.SearchChallengePortal
+import com.cosmos.unreddit.util.SearchGate
 import com.cosmos.unreddit.util.extension.interlace
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.JsonWriter
@@ -771,7 +773,7 @@ class RedditOfficialSource @Inject constructor(
             append(searchSort(sort))
             if (!after.isNullOrBlank()) append("&after=").append(after)
         }
-        val doc = Jsoup.parse(fetchPage(url))
+        val doc = fetchSearchPage(url, query)
         val children = parseSearchBlocks(doc)
         Listing(KIND_LISTING, ListingData(null, children.size, children, null, null))
     }
@@ -909,7 +911,7 @@ class RedditOfficialSource @Inject constructor(
             append("https://www.reddit.com/search/?q=").append(encode(query))
             append("&sort=").append(searchSort(sort))
         }
-        val doc = Jsoup.parse(fetchPage(url))
+        val doc = fetchSearchPage(url, query)
         val children = parseSearchBlocks(doc)
         Listing(KIND_LISTING, ListingData(null, children.size, children, null, null))
     }
@@ -921,7 +923,7 @@ class RedditOfficialSource @Inject constructor(
         after: String?
     ): Listing = withContext(ioDispatcher) {
         val url = "https://www.reddit.com/search/?q=${encode(query)}&type=user"
-        val doc = Jsoup.parse(fetchPage(url))
+        val doc = fetchSearchPage(url, query)
         val children = doc.select("[data-testid=search-author]").mapNotNull { block ->
             val name = trackerField(block, "profile", "name")
                 ?: block.selectFirst("a[href^=/user/]")?.attr("href")
@@ -948,7 +950,7 @@ class RedditOfficialSource @Inject constructor(
         after: String?
     ): Listing = withContext(ioDispatcher) {
         val url = "https://www.reddit.com/search/?q=${encode(query)}&type=community"
-        val doc = Jsoup.parse(fetchPage(url))
+        val doc = fetchSearchPage(url, query)
         val children = doc.select("[data-testid=search-community]").mapNotNull { block ->
             val name = trackerField(block, "subreddit", "name")
                 ?: block.selectFirst("a[href^=/r/]")?.attr("href")?.removePrefix("/r/")?.trimEnd('/')
@@ -1061,6 +1063,44 @@ class RedditOfficialSource @Inject constructor(
         if (lastWasBlock) throw CfBlockException()
         throw IOException("Reddit.com did not return a usable page ($lastError). Please try again.")
     }
+
+    /**
+     * Fetch+parse a SEARCH page, riding the in-app challenge screen when
+     * reddit's gate rejects the attempt (2.5.115 — the owner allowed exposing
+     * the challenge: "It is OK to expose the challenge screen to the user").
+     * One solve + one retry only; a challenge that cannot be shown (no live
+     * search screen) or that fails surfaces as a clear, message-bearing error
+     * — logged on the way out, never swallowed.
+     */
+    private suspend fun fetchSearchPage(
+        url: String,
+        query: String
+    ): org.jsoup.nodes.Document {
+        try {
+            return Jsoup.parse(fetchPage(url))
+        } catch (blocked: IOException) {
+            if (SearchChallengePortal.solve(query)) {
+                try {
+                    return Jsoup.parse(fetchPage(url))
+                } catch (retry: IOException) {
+                    retry.addSuppressed(blocked)
+                    throw searchBlocked(retry)
+                }
+            }
+            FeedDebug.log(
+                "search gate unsolved: no live challenge handler (handler=" +
+                    "${SearchChallengePortal.hasHandler()}) url=$url"
+            )
+            throw searchBlocked(blocked)
+        }
+    }
+
+    private fun searchBlocked(cause: IOException): IOException = IOException(
+        "Reddit answered the search with its \"prove you're human\" challenge, " +
+            "which could not be completed this time. Please try again.",
+        cause
+    )
+
     // Scope matches the in-memory RedditCookieJar exactly: one root warm-up per
     // process; the trust cookies it earns live for the same lifetime.
     @Volatile
@@ -1249,7 +1289,13 @@ class RedditOfficialSource @Inject constructor(
 
     private fun newRequest(url: String, method: String, forPartial: Boolean): Request {
         val builder = Request.Builder().url(url)
-        builder.addHeader("User-Agent", USER_AGENT)
+        // Search pages ride the in-app challenge grant (2.5.115): the pass is
+        // paired with the user-agent that earned it, so while the window is
+        // open the native search request must speak with that exact voice.
+        // Every other lane keeps the long-standing desktop UA — its flows
+        // demonstrably work with it, and a search must never perturb them.
+        val gateUa = SearchGate.uaFor(url, System.currentTimeMillis())
+        builder.addHeader("User-Agent", gateUa ?: USER_AGENT)
         builder.addHeader(
             "Accept",
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"

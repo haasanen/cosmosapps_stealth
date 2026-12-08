@@ -1,0 +1,218 @@
+package com.cosmos.unreddit.ui.search
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import com.cosmos.unreddit.data.remote.api.reddit.RedditCookieJar
+import com.cosmos.unreddit.ui.postlist.FeedDebug
+import com.cosmos.unreddit.util.SearchGate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * The in-app "prove your humanity" challenge screen (2.5.115; the owner
+ * explicitly allowed exposing it: "It is OK to expose the challenge screen
+ * to the user").
+ *
+ * Why a WebView and what it is NOT: reddit's search gate is a Google reCAPTCHA
+ * checkbox — it only runs where Google's JavaScript runs, and native HTTP can
+ * never mint that attestation (measured exhaustively 2026-11/12: every native
+ * search lane 403s or login-walls). The WebView here loads ONE reddit search
+ * page, the user taps the checkbox if the interstitial appears (the page's own
+ * PoW solve happens without the user), and the app then throws this WebView
+ * away: results themselves are fetched and rendered by the native stack
+ * (SSR parser + native cards), never inside it. It is a key, not a browser.
+ *
+ * Grant mechanics (rounds 2026-11-26 → 12-08, this network): passing mints a
+ * handful of reddit cookies that let a plain native request return the FULL
+ * results page for only ~1-2 minutes, and cross-client replays of a solved
+ * session keep failing — consistent with the grant being paired to the
+ * user-agent that earned it (the device log settles the pairing; the harvest
+ * and the gate below make the paired case cheap to support either way).
+ * Hence [solve] harvests the WebView's WHOLE cookie jar (HttpOnly included —
+ * `CookieManager.getCookie()` hides exactly the cookies that matter, and
+ * `WebView.getCookies` is reached reflectively because the compile stub here
+ * lacks it), replays it into the shared native jar, and hands the WebView's
+ * de-webview-ed user-agent to [SearchGate].
+ */
+class ChallengeSession(private val activity: Activity, private val jar: RedditCookieJar) {
+
+    /** @return true only when the challenge page reported actual result cards. */
+    suspend fun solve(query: String): Boolean = withContext(Dispatchers.Main) {
+        suspendCancellableCoroutine { cont ->
+            val done = AtomicBoolean(false)
+            val main = Handler(Looper.getMainLooper())
+            var dialog: AlertDialog? = null
+            val web = WebView(activity)
+            val gateUa = SearchGate.browserUserAgent(
+                WebSettings.getDefaultUserAgent(activity)
+            )
+            web.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                userAgentString = gateUa
+            }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+
+            fun finish(success: Boolean, why: String) {
+                if (!done.compareAndSet(false, true)) return
+                FeedDebug.log("challenge done success=$success reason=$why len-web=${web.url?.length ?: 0}")
+                main.post {
+                    runCatching { dialog?.dismiss() }
+                    runCatching { (web.parent as? android.view.ViewGroup)?.removeView(web) }
+                    runCatching { web.destroy() }
+                }
+                cont.resumeWith(Result.success(success))
+            }
+
+            val timeout = Runnable { finish(false, "timeout-90s") }
+
+            fun reprobe() {
+                if (done.get()) return@reprobe
+                web.evaluateJavascript(PROBE_JS) { raw ->
+                    val text = raw.removeSurrounding("\"")
+                        .replace("\\\"", "\"")
+                        .replace("\\n", " ")
+                    val count = text.substringBefore('|', "").toIntOrNull() ?: 0
+                    when {
+                        count > 0 -> adoptAndFinish(web, gateUa) { finish(true, "cards=$count") }
+                        text.contains("blocked by network security", ignoreCase = true) ->
+                            finish(false, "hard-block")
+                        else -> {
+                            // challenge (or its interstitial) still on screen —
+                            // the user taps it; the re-probe loop notices the pass
+                            // even when solving does not trigger a page reload.
+                            FeedDebug.log("challenge page open: ${text.take(120)}")
+                            main.postDelayed({ reprobe() }, 3_500)
+                        }
+                    }
+                }
+            }
+
+            web.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (!done.get()) reprobe()
+                }
+            }
+
+            val created = AlertDialog.Builder(activity)
+                .setView(web)
+                .setOnCancelListener { finish(false, "user-dismissed") }
+                .create()
+            dialog = created
+            main.postDelayed(timeout, TIMEOUT_MS)
+            created.setOnDismissListener { main.removeCallbacks(timeout) }
+            FeedDebug.log("challenge session open len-url=${("https://www.reddit.com/search/?q=$query").length}")
+            web.loadUrl("https://www.reddit.com/search/?q=${android.net.Uri.encode(query)}")
+            created.show()
+            cont.invokeOnCancellation {
+                main.removeCallbacks(timeout)
+                runCatching { if (created.isShowing) created.cancel() }
+            }
+        }
+    }
+
+    /**
+     * Harvest + replay + close out. `WebView.getCookies` delivers its list
+     * asynchronously (posted on the main thread), so the harvest is a
+     * callback handshake: first non-empty answer wins, a 2 s silence (or any
+     * reflection miss) falls through to the CookieManager header view — which
+     * hides HttpOnly cookies, so it is only the fallback, and the log names
+     * the path + counts so the device log settles which one ran.
+     */
+    private fun adoptAndFinish(web: WebView, gateUa: String, then: () -> Unit) {
+        val settled = AtomicBoolean(false)
+
+        fun adopt(cookies: List<okhttp3.Cookie>, via: String) {
+            if (!settled.compareAndSet(false, true)) return
+            if (cookies.isEmpty()) {
+                // A pass that carries no cookies cannot be replayed natively —
+                // log it loudly, this is the whole point of the session.
+                FeedDebug.log("challenge PASSED but zero cookies captured via=$via — native retry will re-challenge")
+            }
+            RedditCookieJar.replayInto(jar, cookies)
+            CookieManager.getInstance().flush()
+            SearchGate.adopt(gateUa, System.currentTimeMillis())
+            FeedDebug.log("challenge adopted via=$via cookies=${cookies.size} names=${cookies.joinToString(",") { it.name }}")
+            then()
+        }
+
+        fun fromHeader() {
+            val header = CookieManager.getInstance().getCookie("https://www.reddit.com") ?: ""
+            adopt(RedditCookieJar.parseCookieHeader(header), "cookie-header")
+        }
+
+        Handler(Looper.getMainLooper()).postDelayed({ if (!settled.get()) fromHeader() }, 2_000)
+        try {
+            val method = WebView::class.java.getMethod("getCookies", ValueCallback::class.java)
+            val callback = object : ValueCallback<List<*>> {
+                override fun onReceiveValue(list: List<*>?) {
+                    val cookies = (list ?: emptyList<Any?>()).mapNotNull { raw ->
+                        val element = raw ?: return@mapNotNull null
+                        try {
+                            cookieFromReflected(element)
+                        } catch (e: Exception) {
+                            FeedDebug.logException("reflect cookie element failed", e)
+                            null
+                        }
+                    }
+                    if (cookies.isNotEmpty()) adopt(cookies, "getCookies") else fromHeader()
+                }
+            }
+            method.invoke(web, callback)
+        } catch (e: Exception) {
+            FeedDebug.logException("WebView.getCookies unavailable on this device", e)
+            fromHeader()
+        }
+    }
+
+    /**
+     * Duck-typed element -> okhttp cookie (the WebCookie class is hidden and
+     * absent from the compile stub; every getter access is reflection, and
+     * the domain falls back to the apex host the grant belongs to).
+     */
+    private fun cookieFromReflected(c: Any): okhttp3.Cookie? {
+        val name = c.javaClass.getMethod("getName").invoke(c) as? String ?: return null
+        val value = c.javaClass.getMethod("getValue").invoke(c) as? String ?: return null
+        val domain = (c.javaClass.getMethod("getDomain").invoke(c) as? String)
+            ?.trimStart('.') ?: "reddit.com"
+        val path = (c.javaClass.getMethod("getPath").invoke(c) as? String) ?: "/"
+        val secure = (c.javaClass.getMethod("isSecure").invoke(c) as? Boolean) ?: true
+        return okhttp3.Cookie.Builder()
+            .name(name)
+            .value(value)
+            .domain(domain)
+            .path(path)
+            .apply { if (secure) secure() }
+            .build()
+    }
+
+    companion object {
+        private const val TIMEOUT_MS = 90_000L
+        // "<card count>|<title>|<first 300 chars of visible text>"
+        private const val PROBE_JS =
+            "(() => { const n = document.querySelectorAll('shreddit-post')" +
+                ".length; const t = ((document.body && document.body.innerText) || '')" +
+                ".slice(0, 300).replace(/\\s+/g, ' '); return n + '|' + (document.title || '')" +
+                ".slice(0, 80) + '|' + t; })()"
+
+        /** Unwrap ContextThemeWrapper/ContextWrapper chains to the host Activity. */
+        fun activityFrom(context: Context): Activity? {
+            var ctx: Context = context
+            while (true) {
+                if (ctx is Activity) return ctx
+                ctx = (ctx as? ContextWrapper)?.baseContext ?: return null
+            }
+        }
+    }
+}

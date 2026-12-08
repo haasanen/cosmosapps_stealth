@@ -8,30 +8,42 @@ import androidx.core.view.isVisible
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.navigation.fragment.navArgs
+import androidx.recyclerview.widget.LinearLayoutManager
 import com.cosmos.unreddit.R
+import com.cosmos.unreddit.data.remote.api.reddit.RedditCookieJar
+import com.cosmos.unreddit.data.repository.PostListRepository
 import com.cosmos.unreddit.databinding.FragmentSubredditSearchBinding
 import com.cosmos.unreddit.ui.base.BaseFragment
+import com.cosmos.unreddit.ui.loadstate.NetworkLoadStateAdapter
+import com.cosmos.unreddit.ui.postlist.PostListAdapter
+import com.cosmos.unreddit.ui.search.ChallengeSession
+import com.cosmos.unreddit.ui.sort.SortFragment
+import com.cosmos.unreddit.util.SearchChallengePortal
 import com.cosmos.unreddit.util.SearchUtil
-import com.cosmos.unreddit.util.SearchWebUrls
+import com.cosmos.unreddit.util.extension.addLoadStateListener
+import com.cosmos.unreddit.util.extension.applyWindowInsets
+import com.cosmos.unreddit.util.extension.betterSmoothScrollToPosition
 import com.cosmos.unreddit.util.extension.clearSortingListener
 import com.cosmos.unreddit.util.extension.hideSoftKeyboard
 import com.cosmos.unreddit.util.extension.launchRepeat
 import com.cosmos.unreddit.util.extension.loadSubredditIcon
+import com.cosmos.unreddit.util.extension.onRefreshFromNetwork
 import com.cosmos.unreddit.util.extension.setSortingListener
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * In-subreddit search: the app's own query field, which HANDS OFF to the
- * user's browser on submit (measured 2026-11-27: reddit's search gate
- * 403-blocks the system WebView's Chromium transport by TLS/HTTP2 fingerprint
- * — headers cannot change that verdict; Gecko-class browsers pass logged out;
- * full rationale in ui/search/SearchFragment). The screen stays open after
- * handoff so the query label keeps the search visible; result taps return
- * natively via the reddit.com deep links in the manifest.
+ * In-subreddit search, rendered natively again (2.5.115): the result list is
+ * fetched through the official source's `searchInSubreddit` SSR lane, which
+ * rides the same in-app "prove your humanity" challenge as global search
+ * (registered here via [SearchChallengePortal] while this screen is alive;
+ * rationale in ui/search/SearchFragment). Tapping a result opens it natively;
+ * no browser involvement.
  */
 @AndroidEntryPoint
-class SubredditSearchFragment : BaseFragment() {
+class SubredditSearchFragment : BaseFragment(), PostListAdapter.PostClickListener {
 
     private var _binding: FragmentSubredditSearchBinding? = null
     private val binding get() = _binding!!
@@ -39,6 +51,18 @@ class SubredditSearchFragment : BaseFragment() {
     override val viewModel: SubredditSearchViewModel by viewModels()
 
     private val args: SubredditSearchFragmentArgs by navArgs()
+
+    private lateinit var postListAdapter: PostListAdapter
+
+    @Inject
+    lateinit var repository: PostListRepository
+
+    @Inject
+    lateinit var cookieJar: RedditCookieJar
+
+    private val challengeHandler = SearchChallengePortal.Handler { query ->
+        ChallengeSession(requireActivity(), cookieJar).solve(query)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,9 +80,12 @@ class SubredditSearchFragment : BaseFragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        SearchChallengePortal.install(challengeHandler)
         initResultListener()
         initAppBar()
+        initRecyclerView()
         bindViewModel()
+        binding.loadingState.infoRetry.setActionClickListener { postListAdapter.retry() }
     }
 
     override fun onResume() {
@@ -91,15 +118,60 @@ class SubredditSearchFragment : BaseFragment() {
                     }
                 }
             }
+
+            launch {
+                viewModel.searchData.collect {
+                    binding.loadingState.infoRetry.hide()
+                }
+            }
+
+            launch {
+                viewModel.contentPreferences.collect {
+                    postListAdapter.contentPreferences = it
+                }
+            }
+
+            launch {
+                viewModel.sorting.collect {
+                    binding.appBar.sortIcon.setSorting(it)
+                }
+            }
+
+            launch {
+                viewModel.postDataFlow.collectLatest {
+                    postListAdapter.submitData(it)
+                }
+            }
+        }
+    }
+
+    private fun initRecyclerView() {
+        postListAdapter = PostListAdapter(repository, this, this).apply {
+            addLoadStateListener(binding.listPost, binding.loadingState) {
+                showRetryBar()
+            }
+        }
+
+        binding.listPost.apply {
+            applyWindowInsets(left = false, top = false, right = false)
+            layoutManager = LinearLayoutManager(requireContext())
+            adapter = postListAdapter.withLoadStateHeaderAndFooter(
+                header = NetworkLoadStateAdapter { postListAdapter.retry() },
+                footer = NetworkLoadStateAdapter { postListAdapter.retry() }
+            )
+        }
+
+        launchRepeat(Lifecycle.State.STARTED) {
+            postListAdapter.onRefreshFromNetwork {
+                scrollToTop()
+            }
         }
     }
 
     private fun initAppBar() {
         with(binding.appBar) {
             subredditImage.loadSubredditIcon(args.icon)
-            // Sorting happens on the browser search page now.
-            sortCard.isVisible = false
-            sortIcon.isVisible = false
+            sortCard.setOnClickListener { showSortDialog() }
             cancelCard.setOnClickListener { cancelSearch() }
             backCard.setOnClickListener { onBackPressed() }
             label.setOnClickListener { showSearchInput(true) }
@@ -108,6 +180,8 @@ class SubredditSearchFragment : BaseFragment() {
                 addTarget(backCard)
                 addTarget(subredditImage)
                 addTarget(label)
+                addTarget(sortIcon)
+                addTarget(sortCard)
                 addTarget(cancelCard)
                 setSearchActionListener {
                     handleSearchAction(it)
@@ -120,14 +194,34 @@ class SubredditSearchFragment : BaseFragment() {
         setSortingListener { sorting -> sorting?.let { viewModel.setSorting(it) } }
     }
 
+    private fun scrollToTop() {
+        binding.listPost.betterSmoothScrollToPosition(0)
+    }
+
     private fun showSearchInput(show: Boolean) {
         binding.appBar.searchInput.show(binding.appBar.root, show) {
             with(binding.appBar) {
                 backCard.isVisible = !show
                 label.isVisible = !show
+                sortCard.isVisible = !show
+                sortIcon.isVisible = !show
                 subredditImage.isVisible = !show
                 cancelCard.isVisible = show
             }
+        }
+    }
+
+    private fun showSortDialog() {
+        SortFragment.show(
+            childFragmentManager,
+            viewModel.sorting.value,
+            SortFragment.SortType.SEARCH
+        )
+    }
+
+    private fun showRetryBar() {
+        if (!binding.loadingState.infoRetry.isVisible) {
+            binding.loadingState.infoRetry.show()
         }
     }
 
@@ -143,10 +237,6 @@ class SubredditSearchFragment : BaseFragment() {
     private fun handleSearchAction(query: String) {
         if (SearchUtil.isQueryValid(query)) {
             viewModel.setQuery(query)
-            SearchWebUrls.handOff(
-                requireContext(),
-                SearchWebUrls.inSubreddit(args.subreddit, query)
-            )
             showSearchInput(false)
         }
     }
@@ -161,7 +251,12 @@ class SubredditSearchFragment : BaseFragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        SearchChallengePortal.clearIfCurrent(challengeHandler)
         clearSortingListener()
         _binding = null
+    }
+
+    companion object {
+        const val TAG = "SubredditSearchFragment"
     }
 }

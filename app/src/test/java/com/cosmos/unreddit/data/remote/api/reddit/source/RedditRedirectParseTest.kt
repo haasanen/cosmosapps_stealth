@@ -10,7 +10,7 @@ import org.junit.Test
 
 class RedditRedirectParseTest {
     private val source = RedditOfficialSource(
-        NetworkModule.provideRedditScrapOkHttpClient(),
+        NetworkModule.provideRedditScrapOkHttpClient(RedditCookieJar()),
         NetworkModule.provideRedditMoshi(),
         Dispatchers.IO
     )
