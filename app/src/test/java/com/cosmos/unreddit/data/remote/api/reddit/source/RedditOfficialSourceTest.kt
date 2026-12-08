@@ -463,6 +463,25 @@ class RedditOfficialSourceTest {
     }
 
     @Test
+    fun `search cards carry real counters age and preview`() = runBlocking {
+        val listing = source.searchPost("digital film", null, null, null)
+        val post = listing.data.children.filterIsInstance<PostChild>()
+            .first { it.data.name == "t3_1vz9f7d" }
+        // Fixture block for "My Unlimited Digital Film Camera" (live 2026-11-25):
+        // counter row 1295 votes / 117 comments, timeago 2026-08-26T20:51:38+0000,
+        // preview.redd.it thumbnail. 2.5.115 rendered these as "56y ago / 0 / 0"
+        // with a placeholder because the search parser hard-coded the defaults
+        // (owner screenshot 2026-12-08).
+        assertEquals(1295, post.data.score)
+        assertEquals(117, post.data.commentsNumber)
+        assertEquals(1787777498L, post.data.created)
+        assertTrue(
+            "preview thumbnail missing: ${post.data.thumbnail}",
+            post.data.thumbnail?.contains("chpeeygd8slh1") == true
+        )
+    }
+
+    @Test
     fun `in-subreddit search parses the unit markup`() = runBlocking {
         val listing = source.searchInSubreddit("Android", "bigme", null, null, null)
         val children = listing.data.children.filterIsInstance<PostChild>()

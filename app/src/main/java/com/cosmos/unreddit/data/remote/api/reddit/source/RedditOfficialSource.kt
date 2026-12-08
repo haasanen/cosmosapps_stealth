@@ -2238,6 +2238,33 @@ class RedditOfficialSource @Inject constructor(
                 val author = trackerField(block, "profile", "name")
                     ?: REGEX_AUTHOR.find(tracker)?.groupValues?.getOrNull(1)
                     ?: ""
+                // Real metadata from the result template (owner: 2.5.115 cards
+                // showed "56y ago / 0 / 0" + no preview — the tracker carries
+                // no counters, but the card itself does; live templates of
+                // 2026-11/12 render both result variants with the SAME
+                // counter row + timeago + thumbnail, fixtures fv3_search0 /
+                // insub_search1):
+                //   <div data-testid=search-counter-row><span>
+                //     <faceplate-number number="1295" /> votes</span><span>·
+                //     </span><span><faceplate-number number="117" />
+                //     comments</span></div>
+                //   <faceplate-timeago ts="2026-08-26T20:51:38.491+0000">
+                //   <faceplate-img data-testid=search_post_thumbnail src=...>
+                // The dot-separator span carries no number, so the null guard
+                // skips it; labels ("votes"/"comments") decide which is which.
+                var score = 0
+                var comments = 0
+                block.select("[data-testid=search-counter-row] span").forEach { cell ->
+                    val n = cell.selectFirst("faceplate-number")
+                        ?.attr("number")?.toIntOrNull() ?: return@forEach
+                    when {
+                        cell.text().contains("vote", ignoreCase = true) -> score = n
+                        cell.text().contains("comment", ignoreCase = true) -> comments = n
+                    }
+                }
+                val timeIso = block.selectFirst("faceplate-timeago[ts]")?.attr("ts").orEmpty()
+                val createdUtc = if (timeIso.isBlank()) 0L else parseRedditTimestamp(timeIso)
+                val preview = block.selectFirst("[data-testid=search_post_thumbnail]")?.attr("src")
                 val map = mutableMapOf<String, Any?>(
                     "name" to id,
                     "id" to id.removePrefix("t3_"),
@@ -2245,16 +2272,17 @@ class RedditOfficialSource @Inject constructor(
                     "subreddit_name_prefixed" to "r/$sub",
                     "title" to title,
                     "author" to author,
-                    "created_utc" to 0L,
+                    "created_utc" to createdUtc,
                     "permalink" to link,
                     "url" to (REGEX_URL.find(block.html())?.groupValues?.getOrNull(1) ?: link),
                     "domain" to "self.$sub",
                     "is_self" to false,
-                    "score" to 0,
-                    "num_comments" to 0,
+                    "score" to score,
+                    "num_comments" to comments,
                     "upvote_ratio" to 0.0,
                     "link_flair_richtext" to emptyList<Any>()
                 )
+                preview?.takeIf { it.isNotBlank() }?.let { map["thumbnail"] = it }
                 runCatching { PostChild(parsePost(ensurePostDefaults(map, sub))) }
                     .onFailure { FeedDebug.logException("related-post parse dropped sub=$sub id=${map["id"]}", it) }
                     .getOrNull()
