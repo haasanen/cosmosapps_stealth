@@ -92,6 +92,9 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
                             // challenge (or its interstitial) still on screen —
                             // the user taps it; the re-probe loop notices the pass
                             // even when solving does not trigger a page reload.
+                            // Re-sweep each tick: reddit re-appends the overlapping
+                            // fixed footer when the captcha frame renders late.
+                            sweepFooter(web)
                             FeedDebug.log("challenge page open: ${text.take(120)}")
                             main.postDelayed({ reprobe() }, 3_500)
                         }
@@ -101,6 +104,7 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
 
             web.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
+                    sweepFooter(view)
                     if (!done.get()) reprobe()
                 }
             }
@@ -110,6 +114,22 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
                 .setOnCancelListener { finish(false, "user-dismissed") }
                 .create()
             dialog = created
+            // 2.5.119 (owner screenshot): in the dialog's small viewport
+            // reddit's FIXED-position legal footer ("User Agreement / Privacy
+            // Policy / Content Policy / Help" + copyright) draws ON TOP of the
+            // reCAPTCHA box and steals its taps — the checkbox is clickable
+            // only where nothing covers it. Full-screen viewport + footer
+            // sweep below restore the layout every browser gets for free.
+            created.window?.apply {
+                setLayout(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundDrawable(
+                    android.graphics.drawable.ColorDrawable(android.graphics.Color.WHITE)
+                )
+            }
+            web.setBackgroundColor(android.graphics.Color.WHITE)
             main.postDelayed(timeout, TIMEOUT_MS)
             created.setOnDismissListener { main.removeCallbacks(timeout) }
             FeedDebug.log("challenge session open len-url=${("https://www.reddit.com/search/?q=$query").length}")
@@ -197,8 +217,29 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
             .build()
     }
 
+    /**
+     * Remove the challenge page's FIXED/ABSOLUTE-position legal footer. On a
+     * phone-sized viewport reddit's interstitial stacks the copyright line and
+     * the User-Agreement/Privacy/Content-Policy/Help links directly over the
+     * reCAPTCHA iframe (owner screenshot 12-08 23:07), and those links — being
+     * on top — swallow every tap aimed at the checkbox. Only floating layers
+     * are removed; in-flow footers sit harmlessly at the bottom and stay.
+     * Removal (not display:none) also frees the hit-test layer.
+     */
+    private fun sweepFooter(web: WebView) {
+        web.evaluateJavascript(FOOTER_SWEEP_JS) { raw ->
+            val removed = raw.removeSurrounding("\"").substringBefore('|', "0").toIntOrNull() ?: 0
+            if (removed > 0) FeedDebug.log("challenge footer swept: $removed floating layers removed")
+        }
+    }
+
     companion object {
         private const val TIMEOUT_MS = 90_000L
+        // "<removed count>|<remaining footer text length>"
+        private const val FOOTER_SWEEP_JS =
+            "(() => { let n = 0; for (const e of document.querySelectorAll('footer, [class*=\"footer\" i], [id*=\"footer\" i]'))" +
+                "{ const s = getComputedStyle(e); if (s.position === 'fixed' || s.position === 'absolute') { e.remove(); n++; } }" +
+                " return n + '|' + ((document.body && document.body.innerText) || '').length; })()"
         // "<card count>|<title>|<first 300 chars of visible text>"
         private const val PROBE_JS =
             "(() => { const n = document.querySelectorAll('shreddit-post')" +
