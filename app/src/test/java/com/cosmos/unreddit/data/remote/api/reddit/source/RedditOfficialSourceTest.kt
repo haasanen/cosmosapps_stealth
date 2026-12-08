@@ -100,6 +100,7 @@ class RedditOfficialSourceTest {
             path.contains("/submitted/") -> "sub_user_p1.html"
             path.contains("/user/") -> "pin_user_p.html"
             path.contains("/search/") -> when {
+                url.queryParameter("q") == "flagshow" -> "search_flagson.html"
                 url.queryParameter("type") == "user" -> "search_user.html"
                 url.queryParameter("type") == "community" -> "search_community.html"
                 path.startsWith("/r/") -> "insub_search1.html"
@@ -482,6 +483,24 @@ class RedditOfficialSourceTest {
             "preview thumbnail missing: ${post.data.thumbnail}",
             post.data.thumbnail?.contains("chpeeygd8slh1") == true
         )
+    }
+
+    @Test
+    fun `search cards carry the nsfw and spoiler flags from the tracker`() = runBlocking {
+        // The browser marks spoiler/NSFW cards (owner's browser screenshot
+        // 2026-12-08 evening); the search template carries neither as markup,
+        // only the per-post booleans in the telemetry tracker JSON.
+        val listing = source.searchPost("flagshow", null, null, null)
+        // Fixture: every tracker of the FIRST post's block has its post group
+        // flipped to nsfw+spoiler; all other posts' trackers stay false, so a
+        // leak across blocks would light the second post up too.
+        val post = listing.data.children.filterIsInstance<PostChild>()
+            .first { it.data.name == "t3_1vz9f7d" }
+        assertTrue("over_18 not carried", post.data.isOver18)
+        assertTrue("spoiler not carried", post.data.isSpoiler)
+        val other = listing.data.children.filterIsInstance<PostChild>()
+            .first { it.data.name == "t3_xggym9" }
+        assertFalse("flags leaked across blocks", other.data.isOver18 || other.data.isSpoiler)
     }
 
     @Test

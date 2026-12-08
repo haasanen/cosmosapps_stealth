@@ -2309,6 +2309,8 @@ class RedditOfficialSource @Inject constructor(
                     "id" to id.removePrefix("t3_"),
                     "subreddit" to sub,
                     "subreddit_name_prefixed" to "r/$sub",
+                    "over_18" to trackerBool(block, "nsfw"),
+                    "spoiler" to trackerBool(block, "spoiler"),
                     "title" to title,
                     "author" to author,
                     "created_utc" to createdUtc,
@@ -2328,7 +2330,19 @@ class RedditOfficialSource @Inject constructor(
             }
             .distinctBy { it.data.name }
 
-    /** Reads `."<field>" : "<value>"` (or the object form) out of a tracker block's JSON. */
+    /** True if ANY tracker in the block reports the post-group boolean.
+     * Each search block carries 4-5 trackers (click/impression/subscribe/
+     * share/action) — only some embed the post group, so every tracker must
+     * be consulted, not the first. 2.5.118: the browser marks spoiler/NSFW
+     * cards and we must too. */
+    private fun trackerBool(block: Element, field: String): Boolean {
+        return block.select("search-telemetry-tracker").any { tracker ->
+            Regex("\"post\"\\s*:\\s*\\{[^}]*\"$field\"\\s*:\\s*true")
+                .containsMatchIn(tracker.attr("data-faceplate-tracking-context"))
+        }
+    }
+
+    /** Reads `.\"<field>\" : \"<value>\"` (or the object form) out of a tracker block's JSON. */
     private fun trackerField(block: Element, group: String, field: String): String? {
         val tracker = block.selectFirst("search-telemetry-tracker")?.attr("data-faceplate-tracking-context")
             ?: return null
