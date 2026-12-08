@@ -1,5 +1,7 @@
 package com.cosmos.unreddit.util
 
+import kotlinx.coroutines.CompletableDeferred
+
 /**
  * One-shot UI rendezvous for the search challenge (2.5.115).
  *
@@ -34,8 +36,44 @@ object SearchChallengePortal {
         if (handler === h) handler = null
     }
 
-    /** @return true when the challenge ran and was passed. */
-    suspend fun solve(query: String): Boolean = handler?.solve(query) ?: false
+    /**
+     * The grant is GLOBAL, but one search screen fires three concurrent
+     * requests (posts + communities + users — measured in the device log
+     * 12-08 23:07:39: three "challenge session open" lines from one search).
+     * Without sharing, the user faced three stacked dialogs and had to
+     * re-solve per tab. So the first caller runs the handler and everyone
+     * else awaits the same result; a cancelled first caller resolves the
+     * waiters with false (loud, normal error path) instead of hanging them.
+     */
+    @Volatile
+    private var running: CompletableDeferred<Boolean>? = null
+
+    suspend fun solve(query: String): Boolean {
+        var owner = false
+        val shared = synchronized(this) {
+            running ?: CompletableDeferred<Boolean>().also {
+                running = it
+                owner = true
+            }
+        }
+        if (!owner) return shared.await()
+
+        fun finish(value: Boolean) {
+            synchronized(this) { if (running === shared) running = null }
+            shared.complete(value)
+        }
+        // Cancellation of the owner lands in the catch below too
+        // (CancellationException is a Throwable) — waiters get false, never
+        // a hang, and the rethrow keeps the owner's cancel semantics.
+        val ok = try {
+            handler?.solve(query) ?: false
+        } catch (t: Throwable) {
+            finish(false)
+            throw t
+        }
+        finish(ok)
+        return ok
+    }
 
     fun hasHandler(): Boolean = handler != null
 }
