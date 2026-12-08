@@ -364,6 +364,12 @@ class RedditOfficialFanOutConcurrencyTest {
                 val body = when {
                     isFlaky -> "boom"
                     path.contains("/$emptySub/") -> emptyFeedPage()
+                    // 2026-12-10 probe: the case-variant fallback requests capitalised
+                    // variants (/r/Quiet/, /r/Flaky/); reddit answers wrong-case names
+                    // with a header-less shell — model that faithfully here, otherwise
+                    // the ok-fixture below would masquerade as a wrongly-cased hit.
+                    path.contains("/${emptySub.replaceFirstChar { it.uppercaseChar() }}/") -> emptyFeedPage()
+                    path.contains("/${flakySub.replaceFirstChar { it.uppercaseChar() }}/") -> emptyFeedPage()
                     else -> javaClass.classLoader
                         .getResourceAsStream("reddit_ssr/$okFixture")
                         ?.bufferedReader()?.use { it.readText() }

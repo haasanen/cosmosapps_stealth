@@ -1380,21 +1380,65 @@ class RedditOfficialSource @Inject constructor(
         doc.selectFirst("shreddit-subreddit-header") == null
 
     /**
-     * The canonical (correctly-cased) name of [sub], learned from its RSS feed — which
-     * reddit serves openly (no challenge, no login) and CASE-INSENSITIVELY, and which
-     * stamps the feed-level `<category term="ExactCase" label="r/ExactCase"/>`.
-     * Returns null when the feed has no entries / is unavailable (the sub likely does
-     * not exist at all), or when no category element is present.
+     * The canonical (correctly-cased) name of [sub]. Primary oracle: the RSS feed,
+     * historically served openly and CASE-INSENSITIVELY with
+     * `<category term="ExactCase" label="r/ExactCase"/>`. That channel began answering
+     * **404 even for correctly-cased subs on 2026-12-08** (live-measured for /r/Piracy
+     * from this host and matching the owner's phone log within the same hour — the
+     * anonymous RSS lane is closing/rotating, the same drift that killed other lanes).
+     * Fallback oracle: the still-working SSR lane — probe deterministic case variants
+     * and trust ONLY a page that carries `shreddit-subreddit-header`: wrong-case and
+     * nonexistent names both come back as header-less shell pages, so header presence
+     * confirms the exact spelling. Returns null when nothing resolves.
      */
     private suspend fun canonicalSubredditName(sub: String): String? {
         val url = "https://www.reddit.com/r/$sub/hot/.rss?over18=1&limit=1"
         val xml = runCatching { fetchAtomBody(url) }
             .onFailure { FeedDebug.logException("atom fetch FAILED url=$url", it) }
-            .getOrNull() ?: return null
-        val doc = Jsoup.parse(xml)
-        if (doc.select("entry").isEmpty()) return null
-        return doc.selectFirst("category")?.attr("term")
-            ?.takeIf { it.isNotBlank() && it != sub }
+            .getOrNull()
+        if (xml != null) {
+            val feed = Jsoup.parse(xml)
+            if (feed.select("entry").isNotEmpty()) {
+                feed.selectFirst("category")?.attr("term")
+                    ?.takeIf { it.isNotBlank() && it != sub }
+                    ?.let { return it }
+            }
+        }
+        for (variant in caseVariants(sub)) {
+            val doc = runCatching {
+                Jsoup.parse(fetchPage("https://www.reddit.com/r/$variant/"))
+            }.onFailure {
+                FeedDebug.logException("case-variant probe FAILED r/$variant", it)
+            }.getOrNull() ?: continue
+            if (!isShellPage(doc)) {
+                FeedDebug.log("case-variant resolved r/$sub -> r/$variant")
+                return variant
+            }
+        }
+        return null
+    }
+
+    /**
+     * Deterministic case candidates for [sub], excluding [sub] itself: first-letter
+     * upper-case, and — when the name contains underscores — the underscore-preserving
+     * and underscore-dropping word-capitalised forms. Chosen so the overwhelmingly
+     * common mistypes ("piracy" -> r/Piracy, "wallpaper" -> r/Wallpaper) resolve with
+     * one probe; exotic mid-name capitals (r/GingerbreadHouses) may still miss, which
+     * is the pre-existing behaviour and covered by the RSS oracle when it answers.
+     */
+    internal fun caseVariants(sub: String): List<String> {
+        val out = LinkedHashSet<String>()
+        sub.replaceFirstChar { it.uppercaseChar() }
+            .let { if (it != sub) out += it }
+        if (sub.contains('_')) {
+            sub.split('_').joinToString("_") { s ->
+                s.replaceFirstChar { c -> c.uppercaseChar() }
+            }.let { if (it != sub) out += it }
+            sub.split('_').joinToString("") { s ->
+                s.replaceFirstChar { c -> c.uppercaseChar() }
+            }.let { if (it != sub) out += it }
+        }
+        return out.toList()
     }
 
     private fun subredditFeedUrl(
