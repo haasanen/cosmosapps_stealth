@@ -85,6 +85,9 @@ class RedditOfficialSourceTest {
             return when {
                 path.contains("community-more-posts") -> "cont_android_p1.html"
                 path.contains("profile_posts-more-posts") -> "sub_user_cont.html"
+                // search continuation (2.5.117): /svc/shreddit/search/ and
+                // /svc/shreddit/r/<sub>/search/ carry the opaque next-page cursor
+                path.contains("/search/") -> "svc_search_p2.html"
                 path.contains("comment/") -> "" // comment bodies degrade to ""
                 else -> ""
             }
@@ -479,6 +482,37 @@ class RedditOfficialSourceTest {
             "preview thumbnail missing: ${post.data.thumbnail}",
             post.data.thumbnail?.contains("chpeeygd8slh1") == true
         )
+    }
+
+    @Test
+    fun `search exposes the svc continuation cursor and pages with it`() = runBlocking {
+        val first = source.searchPost("digital film", null, null, null)
+        val after = first.data.after
+        assertNotNull("expected a svc continuation cursor", after)
+        assertTrue("cursor url was: $after",
+            after!!.startsWith("/svc/shreddit/search/") && after.contains("cursor="))
+        // Paging back with that cursor must hit the svc URL, not rebuild /search/:
+        val second = source.searchPost("digital film", null, null, after)
+        assertTrue("second page empty", second.data.children.isNotEmpty())
+        assertTrue("svc url never requested: ${requestedUrls.last()}",
+            requestedUrls.last().contains("/svc/shreddit/search/") && requestedUrls.last().contains("cursor="))
+        // The fragment carries its own next cursor (chained paging works page-forward).
+        assertNotNull("second page lost its cursor", second.data.after)
+    }
+
+    @Test
+    fun `in-subreddit search exposes its svc cursor`() = runBlocking {
+        val listing = source.searchInSubreddit("Android", "bigme", null, null, null)
+        val after = listing.data.after
+        assertNotNull("expected the /svc/shreddit/r/<sub>/search cursor", after)
+        assertTrue("cursor url was: $after", after!!.contains("/search/") && after.contains("cursor="))
+    }
+
+    @Test
+    fun `time filter rides the search url`() = runBlocking {
+        source.searchPost("piracy", null, TimeSorting.WEEK, null)
+        val url = requestedUrls.last()
+        assertTrue("t= missing from $url", url.contains("t=week"))
     }
 
     @Test

@@ -766,16 +766,18 @@ class RedditOfficialSource @Inject constructor(
         timeSorting: TimeSorting?,
         after: String?
     ): Listing = withContext(ioDispatcher) {
+        if (after != null && isSearchCursor(after)) return@withContext fetchSearchContinuation(after, query)
         val url = buildString {
             append("https://www.reddit.com/r/$subreddit/search/?q=")
             append(encode(query))
             append("&restrict_sr=1&sort=")
             append(searchSort(sort))
+            timeSorting?.type?.let { append("&t=").append(it) }
             if (!after.isNullOrBlank()) append("&after=").append(after)
         }
         val doc = fetchSearchPage(url, query)
         val children = parseSearchBlocks(doc)
-        Listing(KIND_LISTING, ListingData(null, children.size, children, null, null))
+        Listing(KIND_LISTING, ListingData(null, children.size, children, searchContinuationSrc(doc), null))
     }
 
     //endregion
@@ -907,14 +909,51 @@ class RedditOfficialSource @Inject constructor(
         timeSorting: TimeSorting?,
         after: String?
     ): Listing = withContext(ioDispatcher) {
+        if (after != null && isSearchCursor(after)) return@withContext fetchSearchContinuation(after, query)
         val url = buildString {
             append("https://www.reddit.com/search/?q=").append(encode(query))
             append("&sort=").append(searchSort(sort))
+            // The time filter was silently dropped since the SSR rewrite
+            // (owner audit 2026-12-08): the sort dialog's "top this week"
+            // still meant all-time. The SSR search page honours t= like the
+            // user-feed lane already does.
+            timeSorting?.type?.let { append("&t=").append(it) }
         }
         val doc = fetchSearchPage(url, query)
         val children = parseSearchBlocks(doc)
-        Listing(KIND_LISTING, ListingData(null, children.size, children, null, null))
+        Listing(KIND_LISTING, ListingData(null, children.size, children, searchContinuationSrc(doc), null))
     }
+
+    /**
+     * Search pages (global + in-subreddit, both result templates, fixtures
+     * fv3_search0/insub_search1) end with a lazy continuation partial whose
+     * src is the next page as an opaque-cursor svc URL:
+     *   /svc/shreddit/search/?q=...&type=posts&cursor=eyJ...
+     *   /svc/shreddit/r/<sub>/search/?q=...&cursor=eyJ...
+     * Fetching it with the SAME solved client (cookie jar + gate UA) returns
+     * the next block set — the live svc behaviour can only be proven on the
+     * device (the host differential lane has been hard-blocked since the
+     * 12-03 probing era), so a failing continuation degrades to "end of
+     * list" loudly-logged, never a crash or a lost page 1.
+     */
+    private fun isSearchCursor(after: String): Boolean =
+        after.contains("cursor=") && after.contains("/search/")
+
+    private fun searchContinuationSrc(doc: Document): String? =
+        doc.select("faceplate-partial[src]").map { it.attr("src") }
+            .firstOrNull { isSearchCursor(it) }
+            ?.takeIf { it.isNotBlank() }
+
+    private suspend fun fetchSearchContinuation(after: String, query: String): Listing =
+        withContext(ioDispatcher) {
+            val url = if (after.startsWith("/")) "https://www.reddit.com$after" else after
+            val doc = runCatching { fetchSearchPage(url, query) }
+                .onFailure { FeedDebug.logException("search continuation FAILED, paging ends url=$url", it) }
+                .getOrNull()
+                ?: return@withContext Listing(KIND_LISTING, ListingData(null, 0, emptyList(), null, null))
+            val children = parseSearchBlocks(doc)
+            Listing(KIND_LISTING, ListingData(null, children.size, children, searchContinuationSrc(doc), null))
+        }
 
     override suspend fun searchUser(
         query: String,
