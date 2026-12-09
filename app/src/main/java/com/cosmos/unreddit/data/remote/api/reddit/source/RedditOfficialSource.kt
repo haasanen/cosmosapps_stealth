@@ -23,6 +23,7 @@ import com.cosmos.unreddit.di.DispatchersModule.IoDispatcher
 import com.cosmos.unreddit.di.NetworkModule.RedditMoshi
 import com.cosmos.unreddit.di.NetworkModule.RedditScrapOkHttp
 import com.cosmos.unreddit.util.DecorativeTitles
+import com.cosmos.unreddit.util.RetryPolicy
 import com.cosmos.unreddit.util.SearchChallengePortal
 import com.cosmos.unreddit.util.SearchGate
 import com.cosmos.unreddit.util.extension.interlace
@@ -585,6 +586,7 @@ class RedditOfficialSource @Inject constructor(
     ): Listing {        val url = getSubredditViaAtomUrl(multiredd, sort, after)
         var lastError = "no response from server"
         var body: String? = null
+        var definitive = false
         for (attempt in 0 until SSR_RETRIES) {
             val req = newRequest(url, "GET", forPartial = false)
                 .newBuilder()
@@ -600,12 +602,18 @@ class RedditOfficialSource @Inject constructor(
                         if (!b.isNullOrBlank()) { body = b } else { lastError = "empty response body" }
                     } else {
                         lastError = "HTTP ${it.code}"
+                        if (!RetryPolicy.worthRetrying(it.code)) {
+                            // 2.5.122 (owner rule): 4xx answers other than 429
+                            // do not clear by asking again.
+                            FeedDebug.log("Atom HTTP ${it.code} definitive — retrying cannot help url=$url")
+                            definitive = true
+                        }
                     }
                 }
             } else {
                 lastError = "connection failed"
             }
-            if (body != null) break
+            if (body != null || definitive) break
             if (attempt < SSR_RETRIES - 1) delay(SSR_RETRY_BASE_MS * (1L shl attempt))
         }
         val xml = body ?: throw IOException("Reddit.com multiredd feed $url failed ($lastError)")
@@ -733,6 +741,7 @@ class RedditOfficialSource @Inject constructor(
     private suspend fun fetchAtomBody(url: String): String {
         var lastError = "no response from server"
         var body: String? = null
+        var definitive = false
         for (attempt in 0 until SSR_RETRIES) {
             val req = newRequest(url, "GET", forPartial = false)
                 .newBuilder()
@@ -748,12 +757,18 @@ class RedditOfficialSource @Inject constructor(
                         if (!b.isNullOrBlank()) { body = b } else { lastError = "empty response body" }
                     } else {
                         lastError = "HTTP ${it.code}"
+                        if (!RetryPolicy.worthRetrying(it.code)) {
+                            // 2.5.122 (owner rule): 4xx answers other than 429
+                            // do not clear by asking again.
+                            FeedDebug.log("Atom HTTP ${it.code} definitive — retrying cannot help url=$url")
+                            definitive = true
+                        }
                     }
                 }
             } else {
                 lastError = "connection failed"
             }
-            if (body != null) break
+            if (body != null || definitive) break
             if (attempt < SSR_RETRIES - 1) delay(SSR_RETRY_BASE_MS * (1L shl attempt))
         }
         return body ?: throw IOException("Reddit.com Atom feed $url failed ($lastError)")
@@ -1062,7 +1077,21 @@ class RedditOfficialSource @Inject constructor(
         var lastError = "no response from server"
         var lastWasBlock = false
         for (attempt in 0 until SSR_RETRIES) {
-            val body = doGet(url, "GET", forPartial = false) ?: continue
+            val (status, body) = doGetStatus(url, "GET", forPartial = false)
+            if (body == null) {
+                if (RetryPolicy.worthRetrying(status)) {
+                    lastError = if (status == 0) "no response from server" else "HTTP $status"
+                    FeedDebug.log("fetchPage attempt=$attempt: transient status=$status url=$url")
+                    if (attempt < SSR_RETRIES - 1) delay(SSR_RETRY_BASE_MS * (1L shl attempt))
+                    continue
+                }
+                // 2.5.122 (owner): a 4xx answer — 403/404/410 — will not
+                // change by asking again in the same session; blind repeats
+                // only build the burst that trips network-security blocks.
+                lastError = "HTTP $status (definitive client error — retrying cannot help)"
+                FeedDebug.log("fetchPage: $lastError url=$url")
+                break
+            }
             val marker = cfMarker(body)
             if (marker != null) {
                 lastError = "Cloudflare challenge page"
@@ -1298,17 +1327,33 @@ class RedditOfficialSource @Inject constructor(
      */
     private suspend fun fetchPartial(url: String): String? {
         for (method in listOf("GET", "POST")) {
-            val body = doGet(url, method, forPartial = true)
+            val (status, body) = doGetStatus(url, method, forPartial = true)
             if (body != null) {
                 val marker = cfMarker(body) ?: return body
                 FeedDebug.log("fetchPartial $method: CF marker=$marker url=$url")
+            } else if (!RetryPolicy.worthRetrying(status) && status != 403 && status != 405) {
+                // 2.5.122: a definitive 404/410 stays missing however often
+                // we ask and by whichever method (POST-fallback only ever
+                // earned its keep on gated/5xx answers, and 405 literally
+                // means "try another method").
+                FeedDebug.log("fetchPartial $method: HTTP $status definitive — no POST fallback url=$url")
+                break
             }
         }
         FeedDebug.log("fetchPartial GAVE UP url=$url")
         return null
     }
 
-    private suspend fun doGet(url: String, method: String, forPartial: Boolean): String? {
+    private suspend fun doGet(url: String, method: String, forPartial: Boolean): String? =
+        doGetStatus(url, method, forPartial).second
+
+    /**
+     * [doGet] plus the HTTP status: 0 means the call never got a response
+     * (connection failure/exception). 2.5.122: loops must distinguish
+     * transient from definitive answers (owner rule: "500s might clear,
+     * 400s won't") instead of blind-retrying 4xx.
+     */
+    private suspend fun doGetStatus(url: String, method: String, forPartial: Boolean): Pair<Int, String?> {
         // TEMP diagnostics (JVM-safe in FeedDebug; removed once root cause is found).
         val t0 = System.currentTimeMillis()
         val result = try {
@@ -1333,12 +1378,12 @@ class RedditOfficialSource @Inject constructor(
                             " type=${resp.header("content-type") ?: "-"}" +
                             " bodyLen=${body?.length ?: 0} sniff=$sniff"
                     )
-                    null
+                    resp.code to null
                 } else {
                     if (finalUrl != url) {
                         FeedDebug.log("HTTP $method ${resp.code} redirected -> $finalUrl")
                     }
-                    body
+                    resp.code to body
                 }
             }
         } catch (e: CancellationException) {
@@ -1348,7 +1393,7 @@ class RedditOfficialSource @Inject constructor(
             throw e
         } catch (e: Exception) {
             com.cosmos.unreddit.ui.postlist.FeedDebug.logException("HTTP FAILED ${System.currentTimeMillis() - t0}ms", e)
-            return null
+            0 to null
         }
         return result
     }
