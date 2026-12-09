@@ -97,7 +97,7 @@ jobs:
         done
         CHANGELOG=""
         if [ -n "$PREV_TAG" ]; then
-          CHANGES=$(git log --no-merges --format="  * [%h](https://github.com/${GITHUB_REPOSITORY}/commit/%h) %s" "$PREV_TAG..HEAD" | grep -v 'ci: ' | head -30)
+          CHANGES=$(git log --no-merges --format="  * [%h](https://github.com/${GITHUB_REPOSITORY}/commit/%h) %s" "$PREV_TAG..HEAD" | grep -v 'ci: ' | head -30) || true
           NCOMMITS=$(printf '%s\n' "$CHANGES" | grep -c '\*' || true)
           PL="s"
           [ "$NCOMMITS" = "1" ] && PL=""
