@@ -96,9 +96,10 @@ class SearchChallengeGateTest {
     @Test
     fun `gate waits for the challenge session then retries once and renders`() = runBlocking {
         challengeAnswer = true
-        // fetchPage itself re-probes the CF block three times before giving up;
-        // the challenge only enters after those three real attempts.
-        blockedPrefix = 3
+        // 2.5.121: a blocked search is ONE probe (the js-challenge retry loop
+        // is off for search — measured dead and burst-forming), then the
+        // challenge, then one retried fetch.
+        blockedPrefix = 1
         val source = buildSource()
         // A live search screen is represented by a handler that "solves".
         var solves = 0
@@ -111,7 +112,7 @@ class SearchChallengeGateTest {
         val posts = listing.data.children.filterIsInstance<PostChild>()
         assertTrue("the fixture carries search cards", posts.isNotEmpty())
         assertEquals("exactly one challenge round", 1, solves)
-        assertEquals("three blocked attempts + one retried fetch", 4, requests.size)
+        assertEquals("one blocked probe + one retried fetch", 2, requests.size)
     }
 
     @Test
@@ -129,7 +130,7 @@ class SearchChallengeGateTest {
             ioe.message?.contains("prove you're human") == true
         )
         assertEquals("the user is asked exactly once", 1, solves)
-        assertEquals("no retry after a declined challenge", 3, requests.size)
+        assertEquals("no retry after a declined challenge", 1, requests.size)
     }
 
     @Test

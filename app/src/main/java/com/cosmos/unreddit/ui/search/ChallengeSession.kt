@@ -76,6 +76,8 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
             }
 
             val timeout = Runnable { finish(false, "timeout-90s") }
+            var hardBlockReloads = 0
+            val challengeUrl = "https://www.reddit.com/search/?q=${android.net.Uri.encode(query)}"
 
             fun reprobe() {
                 if (done.get()) return@reprobe
@@ -86,8 +88,27 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
                     val count = text.substringBefore('|', "").toIntOrNull() ?: 0
                     when {
                         count > 0 -> adoptAndFinish(web, gateUa) { finish(true, "cards=$count") }
-                        text.contains("blocked by network security", ignoreCase = true) ->
-                            finish(false, "hard-block")
+                        text.contains("blocked by network security", ignoreCase = true) -> {
+                            // 2.5.121: these blocks are often BURST-created (our
+                            // own pre-challenge 403 flood — measured 19 requests
+                            // in 3.5s) and expire in seconds; reload patiently
+                            // before declaring defeat. The old immediate fail
+                            // turned a transient edge block into "Something went
+                            // wrong" even after a successful checkbox tap
+                            // (device log 12-08 23:59:31, build 220).
+                            if (hardBlockReloads < HARD_BLOCK_RELOADS) {
+                                hardBlockReloads++
+                                FeedDebug.log(
+                                    "challenge hit network-security block; " +
+                                        "reload $hardBlockReloads/$HARD_BLOCK_RELOADS after backoff"
+                                )
+                                main.postDelayed({
+                                    if (!done.get()) web.loadUrl(challengeUrl)
+                                }, 3_000L * hardBlockReloads)
+                            } else {
+                                finish(false, "hard-block x$hardBlockReloads")
+                            }
+                        }
                         else -> {
                             // challenge (or its interstitial) still on screen —
                             // the user taps it; the re-probe loop notices the pass
@@ -132,8 +153,8 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
             web.setBackgroundColor(android.graphics.Color.WHITE)
             main.postDelayed(timeout, TIMEOUT_MS)
             created.setOnDismissListener { main.removeCallbacks(timeout) }
-            FeedDebug.log("challenge session open len-url=${("https://www.reddit.com/search/?q=$query").length}")
-            web.loadUrl("https://www.reddit.com/search/?q=${android.net.Uri.encode(query)}")
+            FeedDebug.log("challenge session open len-url=${challengeUrl.length}")
+            web.loadUrl(challengeUrl)
             created.show()
             cont.invokeOnCancellation {
                 main.removeCallbacks(timeout)
@@ -235,6 +256,9 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
 
     companion object {
         private const val TIMEOUT_MS = 90_000L
+        // Patient reloads when the challenge page itself answers with the
+        // network-security block — these expire in seconds (2.5.121).
+        private const val HARD_BLOCK_RELOADS = 2
         // "<removed count>|<remaining footer text length>"
         private const val FOOTER_SWEEP_JS =
             "(() => { let n = 0; for (const e of document.querySelectorAll('footer, [class*=\"footer\" i], [id*=\"footer\" i]'))" +

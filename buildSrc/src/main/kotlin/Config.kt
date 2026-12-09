@@ -7,6 +7,6 @@ object Config {
     const val compileSdk = 34
     const val targetSdk = 34
 
-    const val versionCode = 220
-    const val versionName = "2.5.120"
+    const val versionCode = 221
+    const val versionName = "2.5.121"
 }

@@ -1104,6 +1104,33 @@ class RedditOfficialSource @Inject constructor(
     }
 
     /**
+     * One shot at a search page — NO js-challenge solve loop and NO retry
+     * (2.5.121: the device log measured one search paying 19 requests in 3.5s
+     * to a lane measured dead 2026-11/12 — three tabs x three attempts x the
+     * PoW resubmit each, plus warm-up — a bot-shaped burst that now answers
+     * with a network-security HARD block before the user even gets the
+     * checkbox. One request per tab, and a gate answer goes straight to the
+     * challenge screen.)
+     */
+    private suspend fun fetchSearchRaw(url: String): String {
+        val body = doGet(url, "GET", forPartial = false)
+            ?: throw IOException("Reddit.com did not return a usable page (no response). Please try again.")
+        val marker = cfMarker(body)
+        if (marker != null) {
+            FeedDebug.log("fetchSearchRaw: CF block marker=$marker len=${body.length} url=$url")
+            throw CfBlockException()
+        }
+        if (parseJsChallenge(body) != null) {
+            FeedDebug.log("fetchSearchRaw: reddit gate (JS challenge) — straight to the user challenge url=$url")
+            throw IOException("Reddit.com did not return a usable page (JS challenge). Please try again.")
+        }
+        if (body.length < 30_000) {
+            FeedDebug.log("fetchSearchRaw: SMALL page accepted as real len=${body.length} url=$url")
+        }
+        return body
+    }
+
+    /**
      * Fetch+parse a SEARCH page, riding the in-app challenge screen when
      * reddit's gate rejects the attempt (2.5.115 — the owner allowed exposing
      * the challenge: "It is OK to expose the challenge screen to the user").
@@ -1116,11 +1143,11 @@ class RedditOfficialSource @Inject constructor(
         query: String
     ): org.jsoup.nodes.Document {
         try {
-            return Jsoup.parse(fetchPage(url))
+            return Jsoup.parse(fetchSearchRaw(url))
         } catch (blocked: IOException) {
             if (SearchChallengePortal.solve(query)) {
                 try {
-                    return Jsoup.parse(fetchPage(url))
+                    return Jsoup.parse(fetchSearchRaw(url))
                 } catch (retry: IOException) {
                     retry.addSuppressed(blocked)
                     throw searchBlocked(retry)
