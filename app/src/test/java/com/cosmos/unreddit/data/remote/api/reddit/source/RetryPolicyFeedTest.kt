@@ -3,6 +3,7 @@ package com.cosmos.unreddit.data.remote.api.reddit.source
 import com.cosmos.unreddit.data.model.Sort
 import com.cosmos.unreddit.data.remote.api.reddit.model.PostChild
 import com.cosmos.unreddit.di.NetworkModule
+import com.cosmos.unreddit.util.RateCooldown
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
@@ -29,6 +30,7 @@ class RetryPolicyFeedTest {
     private var flakyHits = 0
 
     private fun buildSource(): RedditOfficialSource {
+        RateCooldown.resetForTest()  // lane gate is a singleton — isolate suites
         val stub = Interceptor { chain ->
             val req = chain.request()
             requests += req.url.toString()

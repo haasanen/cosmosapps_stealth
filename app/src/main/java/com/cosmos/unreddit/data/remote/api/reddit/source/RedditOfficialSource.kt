@@ -23,6 +23,7 @@ import com.cosmos.unreddit.di.DispatchersModule.IoDispatcher
 import com.cosmos.unreddit.di.NetworkModule.RedditMoshi
 import com.cosmos.unreddit.di.NetworkModule.RedditScrapOkHttp
 import com.cosmos.unreddit.util.DecorativeTitles
+import com.cosmos.unreddit.util.RateCooldown
 import com.cosmos.unreddit.util.RetryPolicy
 import com.cosmos.unreddit.util.SearchChallengePortal
 import com.cosmos.unreddit.util.SearchGate
@@ -56,6 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okio.Buffer
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -1325,13 +1327,22 @@ class RedditOfficialSource @Inject constructor(
      * body or null. A null body means the caller degrades gracefully (e.g. an empty comment
      * body, or a page without its continuation cards) instead of failing the whole request.
      */
-    private suspend fun fetchPartial(url: String): String? {
+    internal suspend fun fetchPartial(url: String): String? {
+        var transientAnswer = false
         for (method in listOf("GET", "POST")) {
+            if (method == "POST" && transientAnswer) {
+                // A 429/5xx says "later": firing the fallback leg 0 ms later
+                // (and on 2.5.122 and older, 0 ms into an okhttp crash) never
+                // helped. One pause before the last card we hold, same idiom
+                // as the transient fetchPage backoff.
+                delay(SSR_RETRY_BASE_MS)
+            }
             val (status, body) = doGetStatus(url, method, forPartial = true)
+            transientAnswer = RetryPolicy.worthRetrying(status)
             if (body != null) {
                 val marker = cfMarker(body) ?: return body
                 FeedDebug.log("fetchPartial $method: CF marker=$marker url=$url")
-            } else if (!RetryPolicy.worthRetrying(status) && status != 403 && status != 405) {
+            } else if (!transientAnswer && status != 403 && status != 405) {
                 // 2.5.122: a definitive 404/410 stays missing however often
                 // we ask and by whichever method (POST-fallback only ever
                 // earned its keep on gated/5xx answers, and 405 literally
@@ -1356,6 +1367,20 @@ class RedditOfficialSource @Inject constructor(
     private suspend fun doGetStatus(url: String, method: String, forPartial: Boolean): Pair<Int, String?> {
         // TEMP diagnostics (JVM-safe in FeedDebug; removed once root cause is found).
         val t0 = System.currentTimeMillis()
+        // Lane-wide 429 cooldown (owner log 12-10, build 222: one fan-out burst
+        // put the ENTIRE reddit lane into a minutes-long snooserv penalty —
+        // every comment section then burned its whole 3x3 retry ladder inside
+        // the window and loaded a minute or two later anyway). A 429 says
+        // "later" for the whole lane; waiting the window and firing ONE request
+        // when it opens beats nine doomed requests through it.
+        val cooled = RateCooldown.remainingMs(System.currentTimeMillis())
+        if (cooled > 0L) {
+            val wait = minOf(cooled, LANE_WAIT_CAP_MS)
+            if (RateCooldown.shouldLogWait(System.currentTimeMillis())) {
+                FeedDebug.log("lane cooldown: waiting ${wait}ms (opens in ${cooled}ms) $method url=$url")
+            }
+            delay(wait + LANE_JITTER.nextInt(501))
+        }
         val result = try {
             val req = newRequest(url, method, forPartial)
             okHttpClient.newCall(req).execute().use { resp ->
@@ -1371,15 +1396,27 @@ class RedditOfficialSource @Inject constructor(
                         body == null -> "empty-body"
                         else -> cfMarker(body) ?: if (parseJsChallenge(body) != null) "js-challenge" else "other"
                     }
+                    val retryAfter = resp.header("retry-after")?.trim()?.toLongOrNull()
+                    val lane = if (resp.code == 429) {
+                        RateCooldown.noteRateLimited(retryAfter, System.currentTimeMillis())
+                    } else {
+                        0L
+                    }
                     FeedDebug.log(
                         "HTTP $method status=${resp.code} url=$url final=$finalUrl" +
                             " loc=${resp.header("location") ?: "-"}" +
                             " server=${resp.header("server") ?: "-"}" +
                             " type=${resp.header("content-type") ?: "-"}" +
-                            " bodyLen=${body?.length ?: 0} sniff=$sniff"
+                            " bodyLen=${body?.length ?: 0} sniff=$sniff" +
+                            if (resp.code == 429) {
+                                " retry-after=${retryAfter ?: "-"} lane=${lane}ms"
+                            } else {
+                                ""
+                            }
                     )
                     resp.code to null
                 } else {
+                    RateCooldown.noteSuccess()
                     if (finalUrl != url) {
                         FeedDebug.log("HTTP $method ${resp.code} redirected -> $finalUrl")
                     }
@@ -1398,7 +1435,7 @@ class RedditOfficialSource @Inject constructor(
         return result
     }
 
-    private fun newRequest(url: String, method: String, forPartial: Boolean): Request {
+    internal fun newRequest(url: String, method: String, forPartial: Boolean): Request {
         val builder = Request.Builder().url(url)
         // Search pages ride the in-app challenge grant (2.5.115): the pass is
         // paired with the user-agent that earned it, so while the window is
@@ -1422,7 +1459,12 @@ class RedditOfficialSource @Inject constructor(
         }
         builder.addHeader("Sec-Fetch-Site", "same-origin")
         builder.addHeader("Sec-Fetch-User", "?1")
-        builder.method(method, null)
+        // okhttp refuses a POST without a body ("method POST must have a
+        // request body" — device log 12-10 09:36, build 222): the partial
+        // POST fallback has crashed 0 ms after every transient GET since the
+        // SSR source landed. Browsers POST these partials with no payload, so
+        // an EMPTY body is the faithful request, not a workaround.
+        builder.method(method, if (method == "POST") EMPTY_BODY else null)
         return builder.build()
     }
 
@@ -2668,6 +2710,19 @@ class RedditOfficialSource @Inject constructor(
                 " cards=$cardsParsed" +
                 " cont=$continued"
         private const val SSR_RETRY_BASE_MS = 1_000L
+
+        // okhttp hard-rejects bodiless POSTs; browsers send these partial POSTs
+        // with no payload, so an empty body is both faithful and legal.
+        private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
+
+        // A cooldown wait never parks a caller longer than this in ONE go;
+        // if the lane is still closed after the cap the request fires anyway
+        // and a fresh 429 (if any) re-arms the gate.
+        private const val LANE_WAIT_CAP_MS = 90_000L
+
+        // Wake-stagger so queued fan-out callers don't all fire on the exact
+        // millisecond the window opens (java.util.Random: import is util one).
+        private val LANE_JITTER = java.util.Random(0x5ABBDL)
         // Multiredd fan-out: concurrency kept low enough that reddit.com's CF layer
         // does not challenge a burst of per-sub feed requests (73 subs at 4-wide
         // finished in seconds in live tests, 2026-09-01).
