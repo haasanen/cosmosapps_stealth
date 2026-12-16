@@ -34,10 +34,24 @@ object RateCooldown {
 
     /**
      * A 429 just arrived. Returns the window length (ms) now in effect.
-     * [retryAfterSeconds] wins when the server sent it (clamped), otherwise
+     * [retryAfterSeconds] wins when the server sends it (clamped), otherwise
      * the doubling ladder decides.
+     *
+     * Echo rule (owner device log 2026-12-16): a 429 that arrives while the
+     * lane is ALREADY closed is an echo of the penalty the server declared —
+     * typically in-flight answers to requests issued before the first 429
+     * came back (a feed refresh fans out ~a dozen calls). Counting echoes as
+     * fresh penalties let ONE burst ratchet the ladder 30s->60s->120s->240s->
+     * 300s and push the monotonic deadline again at every echo, so comment
+     * opens that dutifully waited the window fired into a still-closed lane
+     * and crawled for minutes. Only a 429 arriving while the lane is OPEN
+     * says something new; echoes return the current remaining window and
+     * change nothing.
      */
     fun noteRateLimited(retryAfterSeconds: Long?, nowMs: Long): Long = synchronized(lock) {
+        if (nowMs < deadlineMs.get()) {
+            return (deadlineMs.get() - nowMs).coerceAtLeast(0L)
+        }
         val requested = if (retryAfterSeconds != null && retryAfterSeconds > 0) {
             // A small Retry-After is still the server's own answer — clamp
             // only the ceiling so nobody waits five minutes on a word.

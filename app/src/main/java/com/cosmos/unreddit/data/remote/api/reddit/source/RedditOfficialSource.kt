@@ -135,7 +135,7 @@ class RedditOfficialSource @Inject constructor(
             getSubredditFanOut(subreddit, sort, timeSorting, after)
         } else {
             var url = subredditFeedUrl(subreddit, sort, timeSorting, after)
-            var body = fetchPage(url)
+            var body = fetchPage(url, laneWait = false)
             var doc = Jsoup.parse(body)
             // Wrong-case subreddit name → reddit's blank shell page (200, ~360 KB, no
             // header, zero cards, no redirect). Resolve the canonical name via the
@@ -144,7 +144,7 @@ class RedditOfficialSource @Inject constructor(
             if (isShellPage(doc)) {
                 canonicalSubredditName(subreddit)?.let { canonical ->
                     url = subredditFeedUrl(canonical, sort, timeSorting, after)
-                    body = fetchPage(url)
+                    body = fetchPage(url, laneWait = false)
                     doc = Jsoup.parse(body)
                 }
             }
@@ -155,7 +155,7 @@ class RedditOfficialSource @Inject constructor(
                         "— check the spelling."
                 )
             }
-            val children = loadFeedContinuation(doc, parsePostCards(doc))
+            val children = loadFeedContinuation(doc, parsePostCards(doc), laneWait = false)
             requireFeedHasPosts(url, body, children)
             Listing(
                 KIND_LISTING,
@@ -189,9 +189,13 @@ class RedditOfficialSource @Inject constructor(
         }
         val confirmedBlock = java.util.concurrent.atomic.AtomicBoolean(false)
         val semaphore = Semaphore(FANOUT_CONCURRENCY)
+        val random = java.util.Random()
         val perSub = coroutineScope {
             subs.mapIndexed { i, sub ->
                 async {
+                    // Stagger starts (owner rule 2026-12-16: background syncs are
+                    // spread out, never spammy) — same idiom as the home fan-out.
+                    delay(random.nextInt(FANOUT_JITTER_MS.toInt()).toLong())
                     semaphore.withPermit {
                         try {
                             // This path is the subreddit view / single fetch: a failed sub
@@ -547,7 +551,7 @@ class RedditOfficialSource @Inject constructor(
 
     override suspend fun getSubredditInfo(subreddit: String): Child = withContext(ioDispatcher) {
         var name = subreddit
-        var doc = Jsoup.parse(fetchPage("https://www.reddit.com/r/$name/"))
+        var doc = Jsoup.parse(fetchPage("https://www.reddit.com/r/$name/", laneWait = false))
         // Same wrong-case shell page as the feed (see isShellPage): resolve the
         // canonical name and re-fetch. Before this fix the shell page parsed to a
         // header-less AboutData (blank subscriber count) and downstream threw a
@@ -555,7 +559,7 @@ class RedditOfficialSource @Inject constructor(
         if (isShellPage(doc)) {
             canonicalSubredditName(subreddit)?.let {
                 name = it
-                doc = Jsoup.parse(fetchPage("https://www.reddit.com/r/$name/"))
+                doc = Jsoup.parse(fetchPage("https://www.reddit.com/r/$name/", laneWait = false))
             }
             if (isShellPage(doc)) {
                 throw IOException(
@@ -805,7 +809,7 @@ class RedditOfficialSource @Inject constructor(
         withContext(ioDispatcher) {
             val url = if (permalink.startsWith("/")) "https://www.reddit.com$permalink"
             else "https://www.reddit.com/$permalink"
-            var body = fetchPage(url)
+            var body = fetchPage(url, laneWait = false)
             var doc = Jsoup.parse(body)
             // Slugless permalinks (e.g. /r/x/comments/abc123/) are served as a JS-redirect
             // stub pointing at the slugged URL. Follow it once so the detail page loads
@@ -815,7 +819,7 @@ class RedditOfficialSource @Inject constructor(
                 if (redirectTarget != null) {
                     val redirectUrl = if (redirectTarget.startsWith("/")) "https://www.reddit.com$redirectTarget"
                     else redirectTarget
-                    body = fetchPage(redirectUrl)
+                    body = fetchPage(redirectUrl, laneWait = false)
                     doc = Jsoup.parse(body)
                 }
             }
@@ -831,7 +835,7 @@ class RedditOfficialSource @Inject constructor(
                 ListingData(null, null, listOf(op), null, null)
             )
 
-            val comments = fetchComments(doc, op.data.subreddit, op.data.name, op.data.title)
+            val comments = fetchComments(doc, op.data.subreddit, op.data.name, op.data.title, laneWait = false)
             val commentsListing = Listing(
                 KIND_LISTING,
                 ListingData(null, comments.size, comments, null, null)
@@ -846,7 +850,7 @@ class RedditOfficialSource @Inject constructor(
             val base = "https://www.reddit.com"
             val things = ids.mapNotNull { id ->
                 runCatching {
-                    val body = fetchPartial("$base/svc/shreddit/comment/$id") ?: return@runCatching null
+                    val body = fetchPartial("$base/svc/shreddit/comment/$id", laneWait = false) ?: return@runCatching null
                     val d = Jsoup.parse(body)
                     val el = d.select("shreddit-comment").firstOrNull() ?: return@runCatching null
                     buildCommentChild(
@@ -873,7 +877,7 @@ class RedditOfficialSource @Inject constructor(
     //region User
 
     override suspend fun getUserInfo(user: String): Child = withContext(ioDispatcher) {
-        val doc = Jsoup.parse(fetchPage("https://www.reddit.com/user/$user/"))
+        val doc = Jsoup.parse(fetchPage("https://www.reddit.com/user/$user/", laneWait = false))
         AboutUserChild(buildAboutUserData(user, doc))
     }
 
@@ -884,10 +888,10 @@ class RedditOfficialSource @Inject constructor(
         after: String?
     ): Listing = withContext(ioDispatcher) {
         val url = userPostsUrl(user, sort, after)
-        val html = fetchPage(url)
+        val html = fetchPage(url, laneWait = false)
         val doc = Jsoup.parse(html)
         val cards = parsePostCards(doc)
-        val children = loadFeedContinuation(doc, cards)
+        val children = loadFeedContinuation(doc, cards, laneWait = false)
         com.cosmos.unreddit.ui.postlist.FeedDebug.log(
             userFeedDiag(url, html, cards.size, children.size > cards.size)
         )
@@ -904,7 +908,7 @@ class RedditOfficialSource @Inject constructor(
             append("https://www.reddit.com/user/$user/comments/?count=").append(PAGE_SIZE)
             if (!after.isNullOrBlank()) append("&after=").append(after)
         }
-        val html = fetchPage(url)
+        val html = fetchPage(url, laneWait = false)
         val doc = Jsoup.parse(html)
         val children = parseProfileComments(doc, user)
         com.cosmos.unreddit.ui.postlist.FeedDebug.log(
@@ -1075,14 +1079,22 @@ class RedditOfficialSource @Inject constructor(
      * multiredd fan-out uses it to abort the remaining requests early so the block
      * is reported (as [FeedBlockedException]) within seconds.
      */
-    private suspend fun fetchPage(url: String): String {
+    private suspend fun fetchPage(url: String, laneWait: Boolean = true): String {
         var lastError = "no response from server"
         var lastWasBlock = false
         for (attempt in 0 until SSR_RETRIES) {
-            val (status, body) = doGetStatus(url, "GET", forPartial = false)
+            val (status, body) = doGetStatus(url, "GET", forPartial = false, laneWait = laneWait)
             if (body == null) {
                 if (RetryPolicy.worthRetrying(status)) {
                     lastError = if (status == 0) "no response from server" else "HTTP $status"
+                    if (!laneWait) {
+                        // Owner rule 2026-12-16: one user action = one request. A transient
+                        // answer (429/5xx/timeout) is reddit's own "not now" — surface it and
+                        // let the user's next tap be the retry, instead of firing the ladder's
+                        // remaining asks through an answer we already have.
+                        FeedDebug.log("fetchPage: user action, one ask only; transient status=$status url=$url")
+                        break
+                    }
                     FeedDebug.log("fetchPage attempt=$attempt: transient status=$status url=$url")
                     if (attempt < SSR_RETRIES - 1) delay(SSR_RETRY_BASE_MS * (1L shl attempt))
                     continue
@@ -1144,7 +1156,7 @@ class RedditOfficialSource @Inject constructor(
      * challenge screen.)
      */
     private suspend fun fetchSearchRaw(url: String): String {
-        val body = doGet(url, "GET", forPartial = false)
+        val body = doGet(url, "GET", forPartial = false, laneWait = false)
             ?: throw IOException("Reddit.com did not return a usable page (no response). Please try again.")
         val marker = cfMarker(body)
         if (marker != null) {
@@ -1327,7 +1339,7 @@ class RedditOfficialSource @Inject constructor(
      * body or null. A null body means the caller degrades gracefully (e.g. an empty comment
      * body, or a page without its continuation cards) instead of failing the whole request.
      */
-    internal suspend fun fetchPartial(url: String): String? {
+    internal suspend fun fetchPartial(url: String, laneWait: Boolean = true): String? {
         var transientAnswer = false
         for (method in listOf("GET", "POST")) {
             if (method == "POST" && transientAnswer) {
@@ -1337,8 +1349,14 @@ class RedditOfficialSource @Inject constructor(
                 // as the transient fetchPage backoff.
                 delay(SSR_RETRY_BASE_MS)
             }
-            val (status, body) = doGetStatus(url, method, forPartial = true)
+            val (status, body) = doGetStatus(url, method, forPartial = true, laneWait = laneWait)
             transientAnswer = RetryPolicy.worthRetrying(status)
+            if (transientAnswer && !laneWait) {
+                // Owner rule 2026-12-16: one user action = one ask; no POST leg through a
+                // transient answer. Gate/challenge bodies still take the POST fallback.
+                FeedDebug.log("fetchPartial: user action, one ask only; transient status=$status url=$url")
+                break
+            }
             if (body != null) {
                 val marker = cfMarker(body) ?: return body
                 FeedDebug.log("fetchPartial $method: CF marker=$marker url=$url")
@@ -1355,16 +1373,18 @@ class RedditOfficialSource @Inject constructor(
         return null
     }
 
-    private suspend fun doGet(url: String, method: String, forPartial: Boolean): String? =
-        doGetStatus(url, method, forPartial).second
+    private suspend fun doGet(url: String, method: String, forPartial: Boolean, laneWait: Boolean = true): String? =
+        doGetStatus(url, method, forPartial, laneWait).second
 
     /**
      * [doGet] plus the HTTP status: 0 means the call never got a response
      * (connection failure/exception). 2.5.122: loops must distinguish
      * transient from definitive answers (owner rule: "500s might clear,
      * 400s won't") instead of blind-retrying 4xx.
+     * laneWait=false (owner rule 2026-12-16): user navigation NEVER queues behind the
+     * lane cooldown — the tap fires immediately; only background fan-out waits.
      */
-    private suspend fun doGetStatus(url: String, method: String, forPartial: Boolean): Pair<Int, String?> {
+    private suspend fun doGetStatus(url: String, method: String, forPartial: Boolean, laneWait: Boolean = true): Pair<Int, String?> {
         // TEMP diagnostics (JVM-safe in FeedDebug; removed once root cause is found).
         val t0 = System.currentTimeMillis()
         // Lane-wide 429 cooldown (owner log 12-10, build 222: one fan-out burst
@@ -1374,7 +1394,10 @@ class RedditOfficialSource @Inject constructor(
         // "later" for the whole lane; waiting the window and firing ONE request
         // when it opens beats nine doomed requests through it.
         val cooled = RateCooldown.remainingMs(System.currentTimeMillis())
-        if (cooled > 0L) {
+        if (!laneWait && cooled > 0L) {
+            FeedDebug.log("user-navigation: firing through lane cooldown ${cooled}ms $method url=$url")
+        }
+        if (laneWait && cooled > 0L) {
             val wait = minOf(cooled, LANE_WAIT_CAP_MS)
             if (RateCooldown.shouldLogWait(System.currentTimeMillis())) {
                 FeedDebug.log("lane cooldown: waiting ${wait}ms (opens in ${cooled}ms) $method url=$url")
@@ -1506,13 +1529,14 @@ class RedditOfficialSource @Inject constructor(
      */
     private suspend fun loadFeedContinuation(
         doc: Document,
-        initial: List<PostChild>
+        initial: List<PostChild>,
+        laneWait: Boolean = true
     ): List<PostChild> {
         val src = doc.selectFirst(CONTINUATION_SELECTOR)?.attr("src") ?: return initial
         if (src.isBlank()) return initial
         val baseUrl = if (doc.location().isNotBlank()) doc.location() else "https://www.reddit.com"
         val url = if (src.startsWith("/")) baseUrl + src else src
-        val body = runCatching { fetchPartial(url) }.getOrNull() ?: return initial
+        val body = runCatching { fetchPartial(url, laneWait = laneWait) }.getOrNull() ?: return initial
         val partial = runCatching { Jsoup.parse(body) }
             .onFailure { FeedDebug.logException("continuation partial parse FAILED url=$url", it) }
             .getOrNull() ?: return initial
@@ -1605,7 +1629,7 @@ class RedditOfficialSource @Inject constructor(
         }
         for (variant in caseVariants(sub)) {
             val doc = runCatching {
-                Jsoup.parse(fetchPage("https://www.reddit.com/r/$variant/"))
+                Jsoup.parse(fetchPage("https://www.reddit.com/r/$variant/", laneWait = false))
             }.onFailure {
                 FeedDebug.logException("case-variant probe FAILED r/$variant", it)
             }.getOrNull() ?: continue
@@ -2229,7 +2253,8 @@ class RedditOfficialSource @Inject constructor(
         doc: Document,
         subreddit: String,
         postName: String,
-        postTitle: String
+        postTitle: String,
+        laneWait: Boolean = true
     ): List<Child> = coroutineScope {
         val cards = doc.select("shreddit-comment")
         if (cards.isEmpty()) return@coroutineScope emptyList()
@@ -2251,7 +2276,7 @@ class RedditOfficialSource @Inject constructor(
                     val bodyHtml = when {
                         !inlineBody.isNullOrBlank() -> inlineBody
                         reloadUrl.isNotBlank() -> runCatching {
-                            fetchPartial("$base$reloadUrl")?.let { Jsoup.parse(it).select(".md").firstOrNull()?.html() } ?: ""
+                            fetchPartial("$base$reloadUrl", laneWait = laneWait)?.let { Jsoup.parse(it).select(".md").firstOrNull()?.html() } ?: ""
                         }
                             .onFailure { FeedDebug.logException("comment body reload FAILED url=$base$reloadUrl", it) }
                             .getOrDefault("")
@@ -2339,7 +2364,7 @@ class RedditOfficialSource @Inject constructor(
                     val reloadUrl = el.attr("reload-url")
                     val bodyHtml = if (reloadUrl.isNotBlank()) {
                         runCatching {
-                            fetchPartial("$base$reloadUrl")?.let { Jsoup.parse(it).select(".md").firstOrNull()?.html() } ?: ""
+                            fetchPartial("$base$reloadUrl", laneWait = false)?.let { Jsoup.parse(it).select(".md").firstOrNull()?.html() } ?: ""
                         }
                             .onFailure { FeedDebug.logException("comment body reload FAILED url=$base$reloadUrl", it) }
                             .getOrDefault("")
