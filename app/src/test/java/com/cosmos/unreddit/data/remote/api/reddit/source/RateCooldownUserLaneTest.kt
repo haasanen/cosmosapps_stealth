@@ -19,8 +19,10 @@ import java.util.concurrent.TimeUnit
  * Owner rule 2026-12-16: "If you're adding cooldowns, only do it for background
  * jobs. If the user is navigating right now, then there should be no cooldowns
  * at all." A comment-open tap must fire its request immediately even while the
- * background lane sits in a 429 penalty; background callers keep waiting the
- * window politely. Anti-spam stays where it belongs: bounded retries with
+ * background lane sits in a 429 penalty; background callers skip outright
+ * while the lane cools (2.5.125: a 429 means stop, not "wait then fire
+ * anyway" — zero requests while penalised). Anti-spam stays where it belongs:
+ * bounded retries with
  * backoff per tap (fetchPage ladder) and bounded fan-out concurrency — never
  * an unbounded burst through the penalty.
  */
@@ -68,16 +70,14 @@ class RateCooldownUserLaneTest {
     }
 
     @Test
-    fun `background callers still wait the lane window`() = runBlocking {
+    fun `background callers skip outright while the lane cools, costing zero requests`() = runBlocking {
         RateCooldown.noteRateLimited(null, System.currentTimeMillis())
         val source = buildSource()
-        val t0 = System.currentTimeMillis()
         val body = source.fetchPartial("https://www.reddit.com/r/lane/comments/x/y/", laneWait = true)
-        val elapsed = System.currentTimeMillis() - t0
-        assertEquals("background fires exactly once, after the window", 1, seen.size)
-        // wait = remaining(<=3000) + jitter(0..500); allow timer slack below 2500
-        assertTrue("background must respect the cooldown (waited ${elapsed}ms)", elapsed >= 2_500L)
-        assertEquals("plain usable body", body)
+        // 2.5.125 (owner rule 12-19: minimum requests — 429 means stop, not
+        // "wait then fire anyway"): a cooling lane must not spend ANY request.
+        assertEquals("skipped background fetch must send nothing", 0, seen.size)
+        assertEquals("skip degrades gracefully as null", null, body)
     }
 
     private fun buildSourceAnswering429Once(): RedditOfficialSource {

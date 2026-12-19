@@ -1072,6 +1072,18 @@ class RedditOfficialSource @Inject constructor(
     )
 
     /**
+     * Background fetch refused outright while the lane is rate-limited (2.5.125,
+     * owner rule 12-19: minimum number of requests — a 429 means stop, not
+     * "wait then fire anyway"). Callers already treat a fetch failure as
+     * "keep showing the cached copy", and the message doubles as the honest
+     * error row text when it does surface.
+     */
+    private class RateLimitedException : IOException(
+        "Reddit is temporarily rate-limiting this device (too many requests). " +
+            "Please try again in a minute."
+    )
+
+    /**
      * Fetches a full page, solving the JS challenge when reddit.com answers with one,
      * retrying on failure, then throws if still unusable. Throws [CfBlockException]
      * (distinct from a generic error) when every attempt got a CF *block* page: that
@@ -1188,6 +1200,25 @@ class RedditOfficialSource @Inject constructor(
         try {
             return Jsoup.parse(fetchSearchRaw(url))
         } catch (blocked: IOException) {
+            // 2.5.125: HTTP 429 is a rate limit, not a human gate. Device log
+            // 12-19 18:58:50: three search 429s (snooserv, empty body) opened
+            // the challenge dialog anyway, and reddit's edge answered the
+            // WebView with its "blocked by network security" page — the user
+            // (rightly) read it as a hard wall and dismissed mid-backoff
+            // (18:58:54.579, 18:59:58.857). Why the browser on the same
+            // device passes while this lane 429s is NOT in these logs — not
+            // assumed here, and not needed: there is nothing to solve while
+            // the lane cools, so say so plainly and let the user retry
+            // (owner rule: the user just needs to know if an action failed).
+            val laneMs = RateCooldown.remainingMs(System.currentTimeMillis())
+            if (laneMs > 0) {
+                FeedDebug.log("search rate-limited (not a gate): lane=${laneMs}ms; no challenge url=$url")
+                throw IOException(
+                    "Reddit is temporarily rate-limiting this device (too many requests). " +
+                        "Please try again in a minute.",
+                    blocked
+                )
+            }
             if (SearchChallengePortal.solve(query)) {
                 try {
                     return Jsoup.parse(fetchSearchRaw(url))
@@ -1349,7 +1380,14 @@ class RedditOfficialSource @Inject constructor(
                 // as the transient fetchPage backoff.
                 delay(SSR_RETRY_BASE_MS)
             }
-            val (status, body) = doGetStatus(url, method, forPartial = true, laneWait = laneWait)
+            // 2.5.125: the lane-cooldown skip must keep this function's
+            // contract ("body or null, caller degrades") — a cooling lane is
+            // a graceful miss, not an exception for partial callers.
+            val (status, body) = try {
+                doGetStatus(url, method, forPartial = true, laneWait = laneWait)
+            } catch (_: RateLimitedException) {
+                break
+            }
             transientAnswer = RetryPolicy.worthRetrying(status)
             if (transientAnswer && !laneWait) {
                 // Owner rule 2026-12-16: one user action = one ask; no POST leg through a
@@ -1398,11 +1436,15 @@ class RedditOfficialSource @Inject constructor(
             FeedDebug.log("user-navigation: firing through lane cooldown ${cooled}ms $method url=$url")
         }
         if (laneWait && cooled > 0L) {
-            val wait = minOf(cooled, LANE_WAIT_CAP_MS)
-            if (RateCooldown.shouldLogWait(System.currentTimeMillis())) {
-                FeedDebug.log("lane cooldown: waiting ${wait}ms (opens in ${cooled}ms) $method url=$url")
-            }
-            delay(wait + LANE_JITTER.nextInt(501))
+            // 2.5.125 (owner rule 12-19: minimum requests, tens/hundreds of
+            // queries in quick succession flag the client): waiting out the
+            // window and firing anyway kept the lane pinned — measured on
+            // device 18:57:50-18:59:51: 29 requests, every one a 429,
+            // including background cycles every ~30s. Background now SKIPS
+            // while cooling; the feed keeps its cache and the next open
+            // happens after the window opens on its own.
+            FeedDebug.log("lane cooldown: background request SKIPPED (cooling ${cooled}ms) $method url=$url")
+            throw RateLimitedException()
         }
         val result = try {
             val req = newRequest(url, method, forPartial)

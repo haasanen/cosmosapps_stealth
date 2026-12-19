@@ -16,6 +16,7 @@ import com.cosmos.unreddit.di.DispatchersModule.DefaultDispatcher
 import com.cosmos.unreddit.ui.base.BaseViewModel
 import com.cosmos.unreddit.ui.postlist.FeedDebug
 import com.cosmos.unreddit.util.PostUtil
+import com.cosmos.unreddit.util.RateCooldown
 import com.cosmos.unreddit.util.extension.latest
 import com.cosmos.unreddit.util.extension.updateValue
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -207,6 +208,15 @@ class PostDetailsViewModel @Inject constructor(
                     FeedDebug.logException(
                         "detail load FAILED attempt=$attempt/$MAX_FETCH_ATTEMPTS url=$permalink", e
                     )
+                    // 2.5.125 (owner rule 12-19: minimum requests): a 429 says
+                    // "slow down", and one tap measured 6 GETs (this ladder ran
+                    // twice back-to-back on the device log 18:58:01-10 while
+                    // every answer was 429). While the lane is cooling there is
+                    // nothing to retry INTO — stop and let the user drive.
+                    if (RateCooldown.remainingMs(System.currentTimeMillis()) > 0L) {
+                        FeedDebug.log("detail ladder stopped: lane rate-limited, user-driven retry only")
+                        break
+                    }
                 }
                 if (attempt < MAX_FETCH_ATTEMPTS) {
                     delay(BACKOFF_BASE_MS * (1L shl (attempt - 1))) // 1s, 2s, 4s
