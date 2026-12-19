@@ -33,7 +33,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -71,6 +73,22 @@ class SearchViewModel @Inject constructor(
      * network fetch even for an unchanged term.
      */
     private val _searchGeneration: MutableStateFlow<Long> = MutableStateFlow(0L)
+
+    /**
+     * Tab positions whose data must load. The search screen pre-creates all
+     * three ViewPager pages, and every pre-created page used to collect (and
+     * therefore fetch) immediately — one search cost three requests (owner
+     * rule 12-19: mimic the website, minimum requests). Only tabs the user
+     * has actually opened may fetch; the posts tab (the default page) is
+     * always opened, communities and users join on first open.
+     */
+    private val _visitedTabs = MutableStateFlow(setOf(TAB_POST))
+
+    fun markTabVisited(position: Int) {
+        if (position !in _visitedTabs.value) {
+            _visitedTabs.updateValue(_visitedTabs.value + position)
+        }
+    }
 
     private val _lastRefreshPost: MutableStateFlow<Long> =
         MutableStateFlow(System.currentTimeMillis())
@@ -114,15 +132,35 @@ class SearchViewModel @Inject constructor(
             .onEach { _lastRefreshPost.value = System.currentTimeMillis() }
             .cachedIn(viewModelScope)
 
-        subredditDataFlow = data
-            .flatMapLatest { data -> getSubreddits(data.first, data.second) }
-            .onEach { _lastRefreshSubreddit.value = System.currentTimeMillis() }
-            .cachedIn(viewModelScope)
+        // 2.5.125 (owner rule 12-19: mimic the website + minimum requests):
+        // reddit.com's search makes ONE request; communities and users are
+        // fetched only when those tabs are opened. The ViewPager pre-creates
+        // all three pages (offscreenPageLimit = 2), so every pre-created tab
+        // used to collect its flow immediately — device log 12-19 18:58:50
+        // shows one search costing three GETs (.108/.110/.112). Unopened tabs
+        // now emit nothing until first opened; opening a tab starts its
+        // single initial load then, exactly like the site.
+        subredditDataFlow = combine(data, _visitedTabs) { fetch, visited ->
+            fetch to (TAB_SUBREDDIT in visited)
+        }.distinctUntilChanged().flatMapLatest { (fetch, opened) ->
+            if (opened) {
+                getSubreddits(fetch.first, fetch.second)
+                    .onEach { _lastRefreshSubreddit.value = System.currentTimeMillis() }
+            } else {
+                emptyFlow()
+            }
+        }.cachedIn(viewModelScope)
 
-        userDataFlow = data
-            .flatMapLatest { data -> getUsers(data.first, data.second) }
-            .onEach { _lastRefreshUser.value = System.currentTimeMillis() }
-            .cachedIn(viewModelScope)
+        userDataFlow = combine(data, _visitedTabs) { fetch, visited ->
+            fetch to (TAB_USER in visited)
+        }.distinctUntilChanged().flatMapLatest { (fetch, opened) ->
+            if (opened) {
+                getUsers(fetch.first, fetch.second)
+                    .onEach { _lastRefreshUser.value = System.currentTimeMillis() }
+            } else {
+                emptyFlow()
+            }
+        }.cachedIn(viewModelScope)
     }
 
     private fun getPosts(
@@ -176,5 +214,10 @@ class SearchViewModel @Inject constructor(
 
     companion object {
         private val DEFAULT_SORTING = Sorting(Sort.RELEVANCE, TimeSorting.ALL)
+
+        // ViewPager2 page positions (SearchFragment.initViewPager order).
+        const val TAB_POST = 0
+        const val TAB_SUBREDDIT = 1
+        const val TAB_USER = 2
     }
 }

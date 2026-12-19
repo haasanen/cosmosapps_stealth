@@ -1,5 +1,6 @@
 package com.cosmos.unreddit.data.remote.api.reddit.source
 
+import com.cosmos.unreddit.util.RateCooldown
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -43,6 +44,15 @@ import java.util.concurrent.TimeUnit
  * invariant check under the old implementation.
  */
 class RedditOfficialFanOutConcurrencyTest {
+
+    @org.junit.Before
+    fun openLane() {
+        // RateCooldown is process-global; a live-network class running earlier
+        // in the same fork can leave the lane closed on the real clock, which
+        // 2.5.125 skip semantics turn into "every fan-out sub failed".
+        // Start each fan-out test from a known-open lane.
+        RateCooldown.resetForTest()
+    }
 
     private fun stubClientAlways404(): OkHttpClient = OkHttpClient.Builder()
         .addInterceptor(Interceptor { chain ->

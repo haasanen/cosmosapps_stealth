@@ -1462,7 +1462,14 @@ class RedditOfficialSource @Inject constructor(
                         else -> cfMarker(body) ?: if (parseJsChallenge(body) != null) "js-challenge" else "other"
                     }
                     val retryAfter = resp.header("retry-after")?.trim()?.toLongOrNull()
-                    val lane = if (resp.code == 429) {
+                    // 2.5.125: a 429 that ANSWERS WITH THE JS-CHALLENGE PAGE is
+                    // not the throttle — it is the gate, and the website's own
+                    // behaviour is to solve and resubmit immediately. Penalising
+                    // the lane there made our skip (SKIP) kill the resubmit (the
+                    // 2026-09-03 live-capture challenge tests reproduce exactly
+                    // that). Only plain throttle 429s (empty/generic body) close
+                    // the lane.
+                    val lane = if (resp.code == 429 && sniff != "js-challenge") {
                         RateCooldown.noteRateLimited(retryAfter, System.currentTimeMillis())
                     } else {
                         0L

@@ -136,7 +136,9 @@ class SearchFragment : BaseFragment() {
 
         binding.tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab?) {
-                // ignore
+                // 2.5.125 (mimic the website): an unopened tab fetches nothing;
+                // its first selection is what starts its single initial load.
+                tab?.let { viewModel.markTabVisited(it.position) }
             }
 
             override fun onTabUnselected(tab: TabLayout.Tab?) {

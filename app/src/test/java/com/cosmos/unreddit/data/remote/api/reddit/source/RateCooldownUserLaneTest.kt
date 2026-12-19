@@ -9,6 +9,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -35,6 +36,15 @@ class RateCooldownUserLaneTest {
         RateCooldown.resetForTest()
         RateCooldown.baseWindowMs = 3_000L
         seen.clear()
+    }
+
+    @After
+    fun tearDown() {
+        // The lane is REAL-CLOCK global state (this class calls noteRateLimited
+        // with System.currentTimeMillis()); leaving it closed made a later test
+        // class in the same JVM fork skip its whole fan-out under 2.5.125 skip
+        // semantics (RedditOfficialFanOutConcurrencyTest saw all subs 'failed').
+        RateCooldown.resetForTest()
     }
 
     private fun buildSource(): RedditOfficialSource {

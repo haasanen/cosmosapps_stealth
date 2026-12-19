@@ -5,9 +5,11 @@ import com.cosmos.unreddit.data.remote.api.reddit.RedditCookieJar
 import com.cosmos.unreddit.data.remote.api.reddit.model.AboutChild
 import com.cosmos.unreddit.data.remote.api.reddit.model.PostChild
 import com.cosmos.unreddit.di.NetworkModule
+import com.cosmos.unreddit.util.RateCooldown
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import org.junit.After
 import org.junit.Test
 import java.util.concurrent.TimeUnit
 
@@ -19,6 +21,16 @@ import java.util.concurrent.TimeUnit
  * reddit.com home feed and prints what happens at every step.
  */
 class RedditOfficialDiagnostic {
+
+    /**
+     * This class talks to REAL reddit.com. A live 429 closes the global
+     * RateCooldown lane on the real clock — under 2.5.125 skip semantics that
+     * silently starves every stub-based test class that runs after it in the
+     * same JVM fork (measured: RedditOfficialFanOutConcurrencyTest saw all
+     * subs 'failed' 1 s after a live 429 here). Reset on exit.
+     */
+    @After
+    fun tearDown() = RateCooldown.resetForTest()
 
     private fun client() = OkHttpClient.Builder()
         .connectTimeout(60L, TimeUnit.SECONDS)
