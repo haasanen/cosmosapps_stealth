@@ -24,6 +24,7 @@ import com.cosmos.unreddit.di.NetworkModule.RedditMoshi
 import com.cosmos.unreddit.di.NetworkModule.RedditScrapOkHttp
 import com.cosmos.unreddit.util.DecorativeTitles
 import com.cosmos.unreddit.util.RateCooldown
+import com.cosmos.unreddit.util.RequestPacer
 import com.cosmos.unreddit.util.RetryPolicy
 import com.cosmos.unreddit.util.SearchChallengePortal
 import com.cosmos.unreddit.util.SearchGate
@@ -1445,6 +1446,22 @@ class RedditOfficialSource @Inject constructor(
             // happens after the window opens on its own.
             FeedDebug.log("lane cooldown: background request SKIPPED (cooling ${cooled}ms) $method url=$url")
             throw RateLimitedException()
+        }
+        // 2.5.127 (owner device log 12-20 21:16): the launch fan-out's ~65
+        // req/min tripped the throttle BY ITSELF (first 429 at t+57 s, penalty
+        // measured >=112 s — every comment section inside it answered 429).
+        // Lane-skipping is only half of "never spammy": background callers
+        // also share one steady-rate slot spacer so the sustained background
+        // rate cannot exceed 60000/minGap per minute however many coroutines
+        // are in flight. User navigation (laneWait=false) never waits here.
+        if (laneWait) {
+            val paced = RequestPacer.reserveMs(System.currentTimeMillis())
+            if (paced > 0L) {
+                if (RateCooldown.shouldLogWait(System.currentTimeMillis())) {
+                    FeedDebug.log("background pacing: waiting ${paced}ms before $method $url")
+                }
+                delay(paced)
+            }
         }
         val result = try {
             val req = newRequest(url, method, forPartial)

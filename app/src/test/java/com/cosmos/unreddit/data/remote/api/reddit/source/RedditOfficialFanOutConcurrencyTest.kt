@@ -1,6 +1,7 @@
 package com.cosmos.unreddit.data.remote.api.reddit.source
 
 import com.cosmos.unreddit.util.RateCooldown
+import com.cosmos.unreddit.util.RequestPacer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -52,6 +53,19 @@ class RedditOfficialFanOutConcurrencyTest {
         // 2.5.125 skip semantics turn into "every fan-out sub failed".
         // Start each fan-out test from a known-open lane.
         RateCooldown.resetForTest()
+        // 2.5.127: the background pacer spaces real requests 3 s apart, which
+        // would stretch this 12-sub fan-out past its 30 s timeout (slots alone
+        // are 33 s). These tests pin fan-out INVARIANTS, not pacing — pacing
+        // is pinned by RequestPacerTest. Shrink the gap (same pattern as
+        // RateCooldown's test-shrunk window) and restore it afterwards.
+        RequestPacer.resetForTest()
+        RequestPacer.minGapMs = 0L
+    }
+
+    @org.junit.After
+    fun restorePacer() {
+        RequestPacer.minGapMs = 3_000L
+        RequestPacer.resetForTest()
     }
 
     private fun stubClientAlways404(): OkHttpClient = OkHttpClient.Builder()
