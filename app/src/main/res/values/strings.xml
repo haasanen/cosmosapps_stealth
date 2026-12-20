@@ -68,6 +68,8 @@
     <string name="tab_search_subreddit">Subreddits</string>
     <string name="tab_search_user">Users</string>
 
+    <string name="challenge_block_retrying">Reddit is briefly refusing the check — retrying (%1$d of %2$d)…</string>
+
     <string name="subreddit_button_unsubscribe">Unsubscribe</string>
     <string name="subreddit_button_subscribe">Subscribe</string>
     <string name="subreddit_subscribers">Subscribers</string>

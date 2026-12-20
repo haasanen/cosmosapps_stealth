@@ -11,6 +11,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.cosmos.unreddit.R
 import com.cosmos.unreddit.data.remote.api.reddit.RedditCookieJar
 import com.cosmos.unreddit.ui.postlist.FeedDebug
 import com.cosmos.unreddit.util.SearchGate
@@ -53,7 +54,36 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
             val done = AtomicBoolean(false)
             val main = Handler(Looper.getMainLooper())
             var dialog: AlertDialog? = null
+            // 2.5.126 (owner: the raw reddit block page reads like a dead end):
+            // during hard-block backoff a banner states what the app is doing —
+            // brief refusal, automatic retry — instead of reddit's text alone.
+            val banner = android.widget.TextView(activity).apply {
+                visibility = android.view.View.GONE
+                setBackgroundColor(0xE61F1F1F.toInt())
+                setTextColor(android.graphics.Color.WHITE)
+                gravity = android.view.Gravity.CENTER
+                textSize = 14f
+                val pad = (12 * activity.resources.displayMetrics.density).toInt()
+                setPadding(pad, pad, pad, pad)
+            }
             val web = WebView(activity)
+            val dialogRoot = android.widget.FrameLayout(activity).apply {
+                addView(
+                    web,
+                    android.widget.FrameLayout.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                addView(
+                    banner,
+                    android.widget.FrameLayout.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                        android.view.Gravity.BOTTOM
+                    )
+                )
+            }
             val gateUa = SearchGate.browserUserAgent(
                 WebSettings.getDefaultUserAgent(activity)
             )
@@ -76,7 +106,7 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
             }
 
             val timeout = Runnable { finish(false, "timeout-90s") }
-            var hardBlockReloads = 0
+            val blockPatience = ChallengeBlockPatience()
             val challengeUrl = "https://www.reddit.com/search/?q=${android.net.Uri.encode(query)}"
 
             fun reprobe() {
@@ -92,21 +122,39 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
                             // 2.5.121: these blocks are often BURST-created (our
                             // own pre-challenge 403 flood — measured 19 requests
                             // in 3.5s) and expire in seconds; reload patiently
-                            // before declaring defeat. The old immediate fail
-                            // turned a transient edge block into "Something went
-                            // wrong" even after a successful checkbox tap
-                            // (device log 12-08 23:59:31, build 220).
-                            if (hardBlockReloads < HARD_BLOCK_RELOADS) {
-                                hardBlockReloads++
-                                FeedDebug.log(
-                                    "challenge hit network-security block; " +
-                                        "reload $hardBlockReloads/$HARD_BLOCK_RELOADS after backoff"
-                                )
-                                main.postDelayed({
-                                    if (!done.get()) web.loadUrl(challengeUrl)
-                                }, 3_000L * hardBlockReloads)
-                            } else {
-                                finish(false, "hard-block x$hardBlockReloads")
+                            // before declaring defeat.
+                            // 2.5.126 (owner capture 12-20 02:14, build 225):
+                            // the OLD rule counted every probe TICK, so this
+                            // 3.5 s loop made the session quit at ~8 s having
+                            // performed only ONE reload — 'reload 2/2' was
+                            // logged while its loadUrl had not even fired yet.
+                            // [ChallengeBlockPatience] counts per PAGE LOAD:
+                            // every budgeted reload actually runs, and defeat
+                            // is only declared on a genuinely new blocked page.
+                            when (val d = blockPatience.onBlockTick()) {
+                                is ChallengeBlockPatience.Decision.Reload -> {
+                                    FeedDebug.log(
+                                        "challenge hit network-security block; " +
+                                            "reload ${d.attempt}/${blockPatience.maxReloads} " +
+                                            "after ${d.afterMs}ms backoff"
+                                    )
+                                    banner.text = activity.getString(
+                                        R.string.challenge_block_retrying,
+                                        d.attempt,
+                                        blockPatience.maxReloads
+                                    )
+                                    banner.visibility = android.view.View.VISIBLE
+                                    main.postDelayed({
+                                        if (!done.get()) web.loadUrl(challengeUrl)
+                                    }, d.afterMs)
+                                }
+                                ChallengeBlockPatience.Decision.Wait -> {
+                                    // Block on this page already counted; the
+                                    // reload timer is running — an anomaly-only
+                                    // log stays silent here (owner doctrine).
+                                }
+                                ChallengeBlockPatience.Decision.GiveUp ->
+                                    finish(false, "hard-block x${blockPatience.reloads}")
                             }
                         }
                         else -> {
@@ -115,6 +163,7 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
                             // even when solving does not trigger a page reload.
                             // Re-sweep each tick: reddit re-appends the overlapping
                             // fixed footer when the captcha frame renders late.
+                            banner.visibility = android.view.View.GONE
                             sweepFooter(web)
                             FeedDebug.log("challenge page open: ${text.take(120)}")
                             main.postDelayed({ reprobe() }, 3_500)
@@ -125,13 +174,17 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
 
             web.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
+                    // 2.5.126: every NEW page opens a fresh epoch for the block
+                    // counter — the old per-tick counting quit after one reload
+                    // (see ChallengeBlockPatience kdoc).
+                    blockPatience.onPageLoad()
                     sweepFooter(view)
                     if (!done.get()) reprobe()
                 }
             }
 
             val created = AlertDialog.Builder(activity)
-                .setView(web)
+                .setView(dialogRoot)
                 .setOnCancelListener { finish(false, "user-dismissed") }
                 .create()
             dialog = created
@@ -153,7 +206,7 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
             web.setBackgroundColor(android.graphics.Color.WHITE)
             main.postDelayed(timeout, TIMEOUT_MS)
             created.setOnDismissListener { main.removeCallbacks(timeout) }
-            FeedDebug.log("challenge session open len-url=${challengeUrl.length}")
+            FeedDebug.log("challenge session open len-url=${challengeUrl.length} webview-ua=$gateUa")
             web.loadUrl(challengeUrl)
             created.show()
             cont.invokeOnCancellation {
@@ -256,9 +309,6 @@ class ChallengeSession(private val activity: Activity, private val jar: RedditCo
 
     companion object {
         private const val TIMEOUT_MS = 90_000L
-        // Patient reloads when the challenge page itself answers with the
-        // network-security block — these expire in seconds (2.5.121).
-        private const val HARD_BLOCK_RELOADS = 2
         // "<removed count>|<remaining footer text length>"
         private const val FOOTER_SWEEP_JS =
             "(() => { let n = 0; for (const e of document.querySelectorAll('footer, [class*=\"footer\" i], [id*=\"footer\" i]'))" +
