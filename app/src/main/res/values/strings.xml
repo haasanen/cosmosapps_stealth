@@ -58,6 +58,7 @@
 
     <string name="fragment_subscriptions_label">Subscriptions</string>
     <string name="subscriptions_search_hint">Search through Reddit</string>
+    <string name="suggestion_community_info">Community — tap to open</string>
 
     <string name="search_hint">Search through Reddit</string>
     <string name="search_hint_subreddit">Search in %1$s</string>

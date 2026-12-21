@@ -33,14 +33,21 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
+import com.cosmos.unreddit.data.remote.api.reddit.model.PostChild
+import com.cosmos.unreddit.data.remote.api.reddit.source.CurrentSource
+import com.cosmos.unreddit.util.RateCooldown
+import kotlinx.coroutines.FlowPreview
 import javax.inject.Inject
 
 @HiltViewModel
@@ -50,6 +57,7 @@ class SearchViewModel @Inject constructor(
     private val postMapper: PostMapper2,
     private val subredditMapper: SubredditMapper2,
     private val userMapper: UserMapper2,
+    private val source: CurrentSource,
     @DispatchersModule.DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher
 ) : BaseViewModel(preferencesRepository, repository) {
 
@@ -62,6 +70,37 @@ class SearchViewModel @Inject constructor(
 
     private val _query: MutableStateFlow<String> = MutableStateFlow("")
     val query: StateFlow<String> get() = _query
+
+    // region search-as-you-type suggestions (2.5.128)
+    //
+    // The typed text is NOT the submitted query: _query only changes on submit
+    // (Enter), and the result screens keep their "one search = one generation
+    // bump" semantics untouched. Suggestions ride their own burst: one pair of
+    // SSR search GETs (communities + posts — the same pages the submit path
+    // already fetches, no new endpoint) fired only after the user PAUSED
+    // typing for SUGGEST_DEBOUNCE_MS, and only while the rate lane is open
+    // (background politeness — a burst into a cooling lane is skipped whole).
+    // flatMapLatest cancels the older burst mid-flight, so continuous typing
+    // costs at most one request pair per pause.
+    private val _typedQuery = MutableStateFlow("")
+    private val _suggestions = MutableStateFlow(Suggestions.EMPTY)
+    val suggestions: StateFlow<Suggestions> = _suggestions.asStateFlow()
+
+    fun onQueryTyped(text: String) {
+        if (text.trim().length < SUGGEST_MIN_LENGTH) {
+            // Filtered queries never reach the debounce chain, so clear here
+            // — otherwise the last burst's rows would linger under a cleared
+            // or one-letter input.
+            _suggestions.value = Suggestions.EMPTY
+        }
+        _typedQuery.updateValue(text)
+    }
+
+    /** Hide the dropdown without touching the typed text (row tapped). */
+    fun clearSuggestions() {
+        _suggestions.value = Suggestions.EMPTY
+    }
+    // endregion
 
     /**
      * Monotonic search generation. A plain [MutableStateFlow] for the query alone
@@ -161,6 +200,71 @@ class SearchViewModel @Inject constructor(
                 emptyFlow()
             }
         }.cachedIn(viewModelScope)
+
+        // Suggestion bursts (2.5.128). debounce here = quiet period AFTER the
+        // last keystroke; flatMapLatest kills a burst that is still in flight
+        // when the user resumes typing, so a burst's request pair is at most
+        // one communities + one posts GET, and continuous typing pays nothing.
+        observeSuggestions()
+    }
+
+    @OptIn(FlowPreview::class)
+    private fun observeSuggestions() {
+        viewModelScope.launch {
+            _typedQuery
+                .map { it.trim() }
+                .distinctUntilChanged()
+                .filter { it.length >= SUGGEST_MIN_LENGTH }
+                .debounce(SUGGEST_DEBOUNCE_MS)
+                .flatMapLatest { typed ->
+                    flow { emit(if (shouldSuggestFor(typed, _query.value)) suggestNow(typed) else Suggestions.EMPTY) }
+                }
+                .collect { _suggestions.value = it }
+        }
+    }
+
+    /**
+     * One suggestion burst: community hits + top posts for [typed], via the
+     * SAME one-request-per-page search lane the submit path rides (measured
+     * 12-20: the logged-out site itself fires no typeahead XHRs while typing,
+     * and the retired typeahead endpoints are 404/hard-blocked anonymously —
+     * see SuggestionItem.kt). Skipped whole while the rate lane is cooling
+     * (background jobs never wait, 2.5.125 doctrine); every failure degrades
+     * to "no suggestions this burst", logged with its cause, never swallowed.
+     */
+    private suspend fun suggestNow(typed: String): Suggestions {
+        if (RateCooldown.remainingMs(System.currentTimeMillis()) > 0L) {
+            FeedDebug.log("suggest skip: lane cooling, q=$typed")
+            return Suggestions.EMPTY
+        }
+        val started = System.currentTimeMillis()
+        return try {
+            val subs = source.searchSubreddit(typed, null, null, null)
+                .data?.children.orEmpty()
+                .mapNotNull { (it as? AboutChild)?.data?.displayName?.takeIf(String::isNotEmpty) }
+                .distinct()
+                .take(SUGGEST_MAX_SUBS)
+            val posts = source.searchPost(typed, null, null, null)
+                .data?.children.orEmpty()
+                .mapNotNull { child ->
+                    (child as? PostChild)?.data?.let { p ->
+                        PostSuggestion(
+                            id = p.name.removePrefix("t3_"),
+                            subreddit = p.subreddit,
+                            title = p.title
+                        )
+                    }
+                }
+                .take(SUGGEST_MAX_POSTS)
+            FeedDebug.log(
+                "suggest ok: q=$typed subs=${subs.size} posts=${posts.size} " +
+                    "${System.currentTimeMillis() - started}ms"
+            )
+            Suggestions(subs, posts)
+        } catch (t: Throwable) {
+            FeedDebug.logException("suggest failed: q=$typed", t)
+            Suggestions.EMPTY
+        }
     }
 
     private fun getPosts(
@@ -205,6 +309,9 @@ class SearchViewModel @Inject constructor(
 
     fun setQuery(query: String) {
         _query.updateValue(query)
+        // The submitted query's RESULTS are the suggestion — retire the
+        // dropdown so it never duplicates the screen behind it (2.5.128).
+        _suggestions.value = Suggestions.EMPTY
         // A search is an explicit act: even an UNCHANGED term must refetch (the
         // user may have switched VPN country, so the same query now maps to a
         // different geo-localized result set). The StateFlow above would otherwise

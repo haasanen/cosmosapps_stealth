@@ -5,10 +5,12 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.core.view.isVisible
+import androidx.core.widget.doOnTextChanged
 import androidx.hilt.navigation.fragment.hiltNavGraphViewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.navArgs
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.cosmos.unreddit.R
 import com.cosmos.unreddit.data.remote.api.reddit.RedditCookieJar
@@ -92,9 +94,36 @@ class SearchFragment : BaseFragment() {
         initViewPager()
         bindViewModel()
 
+        // Search-as-you-type dropdown (2.5.128): one paced burst per typing
+        // pause feeds communities + top posts under the search bar.
+        initSuggestionDropdown()
+
         lifecycleScope.launch {
             delay(250)
             showSearchInput(false)
+        }
+    }
+
+    private lateinit var suggestionAdapter: SuggestionAdapter
+
+    private fun initSuggestionDropdown() = with(binding) {
+        suggestionAdapter = SuggestionAdapter(
+            onCommunityClick = { name ->
+                // The auto-complete half: go straight to the community,
+                // exactly like typing the rest and tapping the first result.
+                viewModel.clearSuggestions()
+                openSubreddit(name)
+            },
+            onPostClick = { post ->
+                // The "possible answers" half: open the post + comments.
+                viewModel.clearSuggestions()
+                openRedditLink("https://www.reddit.com/r/${post.subreddit}/comments/${post.id}/")
+            }
+        )
+        suggestionList.layoutManager = LinearLayoutManager(requireContext())
+        suggestionList.adapter = suggestionAdapter
+        appBar.searchInput.doOnTextChanged { text, _, _, _ ->
+            viewModel.onQueryTyped(text?.toString().orEmpty())
         }
     }
 
@@ -111,6 +140,16 @@ class SearchFragment : BaseFragment() {
             launch {
                 viewModel.sorting.collect {
                     binding.appBar.sortIcon.setSorting(it)
+                }
+            }
+
+            launch {
+                // Dropdown visibility follows payload only: an empty burst
+                // (lane cooling, blocked, or query==submitted) hides it, so
+                // the panel never shows stale rows or a spinner (2.5.128).
+                viewModel.suggestions.collect {
+                    binding.suggestionList.isVisible = !it.isEmpty
+                    suggestionAdapter.submitList(it.items())
                 }
             }
         }
