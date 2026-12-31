@@ -99,7 +99,9 @@ class PostListRepository @Inject constructor(
     }
 
     suspend fun subscribe(name: String, profileId: Int, icon: String? = null) {
-        redditDatabase.subscriptionDao().insert(
+        // The name/state emission can lag a tap or another screen can subscribe
+        // first. Upsert so a duplicate subscribe cannot abort the whole process.
+        redditDatabase.subscriptionDao().upsert(
             Subscription(name, System.currentTimeMillis(), icon, profileId)
         )
     }
