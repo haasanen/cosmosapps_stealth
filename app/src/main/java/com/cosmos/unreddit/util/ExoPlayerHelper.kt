@@ -9,10 +9,18 @@ import com.google.android.exoplayer2.upstream.DefaultHttpDataSource
 import com.google.android.exoplayer2.upstream.cache.CacheDataSource
 import com.google.android.exoplayer2.upstream.cache.LeastRecentlyUsedCacheEvictor
 import com.google.android.exoplayer2.upstream.cache.SimpleCache
+import java.io.File
+import java.util.UUID
 
 class ExoPlayerHelper(context: Context) {
 
-    private val cacheDir = context.cacheDir
+    // SimpleCache allows only one live instance per absolute folder. Each media
+    // viewer owns a helper, so give each helper its own cache instead of letting
+    // a second viewer crash while the first one is still playing.
+    private val cacheDir = File(
+        context.cacheDir,
+        "media-viewer-${UUID.randomUUID()}"
+    )
 
     private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
         .setAllowCrossProtocolRedirects(true)
