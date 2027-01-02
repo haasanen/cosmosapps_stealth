@@ -85,7 +85,9 @@ class SubredditViewModel @Inject constructor(
     )
 
     private val subredditName: String
-        get() = about.value.dataValue?.displayName ?: subreddit.value
+        // The database key is the canonical subreddit name, not the decorative
+        // display-name used by the header (r/Piracy's faux-small-cap title).
+        get() = about.value.dataValue?.title?.takeIf { it.isNotBlank() } ?: subreddit.value
 
     private val icon: String?
         get() = about.value.dataValue?.icon
