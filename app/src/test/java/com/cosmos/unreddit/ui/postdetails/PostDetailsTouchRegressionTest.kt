@@ -1,6 +1,7 @@
 package com.cosmos.unreddit.ui.postdetails
 
 import android.app.Activity
+import android.graphics.Color
 import android.view.ContextThemeWrapper
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -28,6 +29,17 @@ class PostDetailsTouchRegressionTest {
         fixture.tap(fixture.title)
 
         assertEquals("the list underneath the detail overlay received the tap", 0, fixture.underlyingClicks)
+    }
+
+    @Test
+    fun detailOverlayHasNoPressedRipple() {
+        val fixture = DetailOverlayFixture()
+
+        assertEquals(
+            "the full-screen detail overlay must not paint a theme-colored pressed ripple",
+            Color.TRANSPARENT,
+            fixture.overlayRippleColor
+        )
     }
 
     @Test
@@ -59,6 +71,9 @@ class PostDetailsTouchRegressionTest {
 
         var underlyingClicks = 0
         var detailClicks = 0
+
+        val overlayRippleColor: Int
+            get() = overlay.rippleColor.defaultColor
 
         init {
             activity.setContentView(parent)
