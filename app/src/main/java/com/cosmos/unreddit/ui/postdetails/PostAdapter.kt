@@ -266,32 +266,7 @@ class PostAdapter(
             // when the preview is allowed to show.
             controller.maybeLoadSharpPoster(contentPreferences)
 
-            when {
-                post.crosspost != null -> {
-                    binding.includeCrosspost.run {
-                        root.isVisible = true
-                        root.setOnClickListener { postClickListener.onClick(post.crosspost) }
-                        title.text = post.crosspost.title
-                        includePostInfo.post = post.crosspost
-                        includePostInfo.textPostAuthor.text = post.crosspost.author
-                        includePostInfo.textSubreddit.text = post.crosspost.subreddit
-                        includePostInfo.groupCrosspost.isVisible = false
-                    }
-                }
-
-                post.crosspostScrap != null -> {
-                    binding.includeCrosspost.run {
-                        root.isVisible = true
-                        title.text = post.crosspostScrap?.title
-                        includePostInfo.textPostAuthor.text = post.crosspostScrap?.author
-                        includePostInfo.textSubreddit.text = post.crosspostScrap?.subreddit
-                        includePostInfo.textPostDate.isVisible = false
-                        includePostInfo.groupCrosspost.isVisible = false
-                    }
-                }
-
-                else -> binding.includeCrosspost.root.isVisible = false
-            }
+            bindCrosspost(post)
 
             binding.includePostMetrics.buttonSave.isChecked = post.saved
         }
@@ -314,6 +289,54 @@ class PostAdapter(
             bindAwards(post)
 
             bindFlairs(post)
+
+            // Payload updates replace the cached stub with the full post. Rebind the
+            // crosspost section too: its click listener must never keep pointing at
+            // the previous post, and a recycled holder must not retain a stale target.
+            bindCrosspost(post)
+        }
+
+        private fun bindCrosspost(post: PostEntity) {
+            binding.includeCrosspost.run {
+                val crosspost = post.crosspost
+                val scrap = post.crosspostScrap
+
+                when {
+                    crosspost != null -> {
+                        root.isVisible = true
+                        root.setOnClickListener { postClickListener.onClick(crosspost) }
+                        title.text = crosspost.title
+                        includePostInfo.post = crosspost
+                        includePostInfo.textPostAuthor.text = crosspost.author
+                        includePostInfo.textSubreddit.text = crosspost.subreddit
+                        includePostInfo.textPostDate.isVisible = true
+                        includePostInfo.groupCrosspost.isVisible = false
+                    }
+
+                    scrap != null -> {
+                        root.isVisible = true
+                        // A scrap contains display metadata only, not a target PostEntity.
+                        // Clear any listener left by an earlier full-crosspost bind.
+                        root.setOnClickListener(null)
+                        title.text = scrap.title
+                        includePostInfo.post = post
+                        includePostInfo.textPostAuthor.text = scrap.author
+                        includePostInfo.textSubreddit.text = scrap.subreddit
+                        includePostInfo.textPostDate.isVisible = false
+                        includePostInfo.groupCrosspost.isVisible = false
+                    }
+
+                    else -> {
+                        root.isVisible = false
+                        root.setOnClickListener(null)
+                        includePostInfo.post = post
+                        includePostInfo.textPostAuthor.text = post.author
+                        includePostInfo.textSubreddit.text = post.subreddit
+                        includePostInfo.textPostDate.isVisible = true
+                        includePostInfo.groupCrosspost.isVisible = false
+                    }
+                }
+            }
         }
 
         private fun bindText(post: PostEntity) {

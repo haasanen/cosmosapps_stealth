@@ -112,21 +112,7 @@ abstract class PostViewHolder(
             }
         }
 
-        when {
-            postEntity.crosspost != null -> {
-                postInfoBinding.groupCrosspost.isVisible = true
-                postInfoBinding.textCrosspostSubreddit.text = postEntity.crosspost.subreddit
-                postInfoBinding.textCrosspostAuthor.text = postEntity.crosspost.author
-            }
-
-            postEntity.crosspostScrap != null -> {
-                postInfoBinding.groupCrosspost.isVisible = true
-                postInfoBinding.textCrosspostSubreddit.text = postEntity.crosspostScrap?.subreddit
-                postInfoBinding.textCrosspostAuthor.text = postEntity.crosspostScrap?.author
-            }
-
-            else -> postInfoBinding.groupCrosspost.isVisible = false
-        }
+        bindCrosspost(postEntity)
 
         postMetricsBinding.buttonSave.isChecked = postEntity.saved
     }
@@ -134,6 +120,30 @@ abstract class PostViewHolder(
     open fun update(post: PostEntity) {
         title.setTextColor(ContextCompat.getColor(title.context, post.textColor))
         postMetricsBinding.buttonSave.isChecked = post.saved
+        // A payload can replace a cached stub with the full post. Refresh the
+        // crosspost metadata as well, or a recycled holder keeps the old target.
+        bindCrosspost(post)
+    }
+
+    private fun bindCrosspost(postEntity: PostEntity) {
+        val crosspost = postEntity.crosspost
+        val scrap = postEntity.crosspostScrap
+
+        when {
+            crosspost != null -> {
+                postInfoBinding.groupCrosspost.isVisible = true
+                postInfoBinding.textCrosspostSubreddit.text = crosspost.subreddit
+                postInfoBinding.textCrosspostAuthor.text = crosspost.author
+            }
+
+            scrap != null -> {
+                postInfoBinding.groupCrosspost.isVisible = true
+                postInfoBinding.textCrosspostSubreddit.text = scrap.subreddit
+                postInfoBinding.textCrosspostAuthor.text = scrap.author
+            }
+
+            else -> postInfoBinding.groupCrosspost.isVisible = false
+        }
     }
 
     class ImagePostViewHolder(
