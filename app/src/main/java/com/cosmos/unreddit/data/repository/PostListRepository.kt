@@ -25,6 +25,7 @@ import com.cosmos.unreddit.data.remote.datasource.SubredditSearchPostDataSource
 import com.cosmos.unreddit.data.remote.datasource.UserPostsDataSource
 import com.cosmos.unreddit.di.DispatchersModule.DefaultDispatcher
 import com.cosmos.unreddit.di.DispatchersModule.MainImmediateDispatcher
+import com.cosmos.unreddit.ui.postlist.FeedDebug
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -101,13 +102,27 @@ class PostListRepository @Inject constructor(
     suspend fun subscribe(name: String, profileId: Int, icon: String? = null) {
         // The name/state emission can lag a tap or another screen can subscribe
         // first. Upsert so a duplicate subscribe cannot abort the whole process.
-        redditDatabase.subscriptionDao().upsert(
-            Subscription(name, System.currentTimeMillis(), icon, profileId)
-        )
+        FeedDebug.log("TEMP_UNSUBSCRIBE_DIAG db-upsert name=$name profileId=$profileId")
+        try {
+            redditDatabase.subscriptionDao().upsert(
+                Subscription(name, System.currentTimeMillis(), icon, profileId)
+            )
+            FeedDebug.log("TEMP_UNSUBSCRIBE_DIAG db-upsert-returned name=$name profileId=$profileId")
+        } catch (t: Throwable) {
+            FeedDebug.logException("TEMP_UNSUBSCRIBE_DIAG db-upsert FAILED name=$name profileId=$profileId", t)
+            throw t
+        }
     }
 
     suspend fun unsubscribe(name: String, profileId: Int) {
-        redditDatabase.subscriptionDao().deleteFromNameAndProfile(name, profileId)
+        FeedDebug.log("TEMP_UNSUBSCRIBE_DIAG db-delete name=$name profileId=$profileId")
+        try {
+            val deleted = redditDatabase.subscriptionDao().deleteFromNameAndProfile(name, profileId)
+            FeedDebug.log("TEMP_UNSUBSCRIBE_DIAG db-delete-returned name=$name profileId=$profileId rows=$deleted")
+        } catch (t: Throwable) {
+            FeedDebug.logException("TEMP_UNSUBSCRIBE_DIAG db-delete FAILED name=$name profileId=$profileId", t)
+            throw t
+        }
     }
 
     //endregion

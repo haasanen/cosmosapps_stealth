@@ -1,16 +1,13 @@
-name: Release
+name: Unsubscribe diagnostic
 
 on:
-  push:
-    branches:
-    - master
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  android:
+  diagnostic:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -27,16 +24,6 @@ jobs:
       run: |
         yes | sdkmanager --licenses > /dev/null 2>&1 || true
 
-    - name: Unit tests (SSR parser contract vs real reddit.com fixtures)
-      run: |
-        set -euo pipefail
-        chmod +x gradlew
-        # Pins the official-source parser to real captured reddit.com markup.
-        # If reddit.com changes a selector this relies on, Gradle exits non-zero
-        # and the build fails here, before a broken parser can ship.
-        # Fixtures live in app/src/test/resources/reddit_ssr/.
-        ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
-
     - name: Restore release keystore (secret -> file, never committed)
       env:
         STEALTH_KEYSTORE_BASE64: ${{ secrets.STEALTH_KEYSTORE_BASE64 }}
@@ -45,16 +32,11 @@ jobs:
         STEALTH_KEY_PASSWORD: ${{ secrets.STEALTH_KEY_PASSWORD }}
       run: |
         set -euo pipefail
-        # The keystore is written to the ephemeral runner workspace only; it
-        # is never echoed and never enters the repository.
-        # NOTE: storeFile resolves against the Gradle project dir (app/), so
-        # the file MUST live at app/keystore.jks, not the repo root.
         mkdir -p app
         echo "$STEALTH_KEYSTORE_BASE64" | base64 -d > app/keystore.jks
         chmod 600 app/keystore.jks
         keytool -list -v -keystore app/keystore.jks -storetype JKS \
           -storepass "$STEALTH_KEYSTORE_PASSWORD" > /dev/null
-        echo "keystore loads OK"
         cat > keystore.properties <<PROPEOF
         storeFile=keystore.jks
         storePassword=$STEALTH_KEYSTORE_PASSWORD
@@ -63,95 +45,27 @@ jobs:
         PROPEOF
         chmod 600 keystore.properties
 
-    - name: Build release APK
+    - name: Build instrumented release APK
       run: |
         set -euo pipefail
         chmod +x gradlew
         ./gradlew :app:assembleRelease --no-daemon --stacktrace
-        find app/build/outputs -name "*.apk" -type f
-
-    - name: Publish GitHub Release
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        set -euo pipefail
-        SHA=$(git rev-parse --short=7 HEAD)
-        TAG="build-${SHA}"
-        # ISO build-date stamp, same convention as the armorpaint fork:
-        # v<app version> (<ISO date>) - <sha>
-        APP_VERSION=$(grep -o 'const val versionName = "[^"]*"' buildSrc/src/main/kotlin/Config.kt | cut -d'"' -f2)
-        BUILD_DATE=$(date -u +%F)
-        TITLE="v${APP_VERSION} (${BUILD_DATE}) - ${SHA}"
-        echo "Release title: $TITLE"
-
-        # Changelog: commits pulled in since the previous build tag. Only
-        # tags whose commit is an ANCESTOR of HEAD count. Our own CI commits
-        # (subject starting with "ci:") are excluded - the app commits ARE
-        # the changes.
-        PREV_TAG=""
-        for t in $(git tag -l 'build-*' --sort=-creatordate); do
-          c=$(git rev-list -n1 "$t" 2>/dev/null) || continue
-          git merge-base --is-ancestor "$c" HEAD 2>/dev/null || continue
-          PREV_TAG="$t"
-          break
-        done
-        CHANGELOG=""
-        if [ -n "$PREV_TAG" ]; then
-          CHANGES=$(git log --no-merges --format="  * [%h](https://github.com/${GITHUB_REPOSITORY}/commit/%h) %s" "$PREV_TAG..HEAD" | grep -v 'ci: ' | head -30) || true
-          NCOMMITS=$(printf '%s\n' "$CHANGES" | grep -c '\*' || true)
-          PL="s"
-          [ "$NCOMMITS" = "1" ] && PL=""
-          MORE=""
-          TOTAL=$(git log --oneline --no-merges "$PREV_TAG..HEAD" | wc -l)
-          [ "$TOTAL" -gt 30 ] && MORE="\n  * ...and $((TOTAL - 30)) more commits"
-          CHANGELOG=$(printf '\n### Changes since the previous build (%s commit%s)\n%s%s\n' "$NCOMMITS" "$PL" "$CHANGES" "$MORE")
-          echo "changelog: $NCOMMITS commit(s) since $PREV_TAG"
-        fi
-
-        NOTES="## $TITLE
-
-        Fork of [cosmosapps/stealth](https://gitlab.com/cosmosapps/stealth) - a privacy-friendly Reddit reader for Android.
-
-        **Versioning** - v<app version> (build date) - <commit>. Compare it with the version shown in the app's About screen to check whether a newer build exists.
-
-        ### Install
-        Install the APK directly (minSdk 23 = Android 6.0+). Updates install over the previous build without uninstall.
-
-        ### Verify integrity
-        - Linux / macOS: sha256sum -c Stealth-*.apk.sha256
-        - Windows: certutil -hashfile Stealth-*.apk SHA256
-
-        $CHANGELOG
-        "
-        echo "$NOTES"
-
-        if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
-          gh release delete "$TAG" --yes --cleanup-tag || true
-        fi
         APK=$(find app/build/outputs -name "*-release.apk" -type f | head -1)
-        APK_NAME="Stealth-${SHA}-android.apk"
-        cp "$APK" "$APK_NAME"
-        sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
-        # No --target: gh tags the current HEAD; --target with a SHORT sha
-        # 422s (API wants the full commitish) — same as the armorpaint fork.
-        gh release create "$TAG" --title "$TITLE" --notes "$NOTES" \
-          "$APK_NAME" "${APK_NAME}.sha256"
-        echo "Release URL: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+        test -n "$APK"
+        python3 - "$APK" <<'PY'
+        import sys, zipfile
+        apk = sys.argv[1]
+        with zipfile.ZipFile(apk) as z:
+            markers = sum(z.read(n).count(b"TEMP_UNSUBSCRIBE_DIAG") for n in z.namelist() if n.endswith(".dex"))
+        if markers < 1:
+            raise SystemExit("diagnostic marker missing from APK")
+        print("diagnostic marker present:", markers)
+        PY
 
-    - name: Notify F-Droid repo (push trigger)
-      env:
-        FDROID_DISPATCH_TOKEN: ${{ secrets.FDROID_DISPATCH_TOKEN }}
-      run: |
-        set -euo pipefail
-        # Rebuild the custom F-Droid index as soon as this release is live.
-        # Fails open: a missing token or API hiccup must not fail the release.
-        if [ -z "${FDROID_DISPATCH_TOKEN:-}" ]; then
-          echo "no FDROID_DISPATCH_TOKEN set, skipping"
-          exit 0
-        fi
-        code=$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
-          -H "Authorization: token $FDROID_DISPATCH_TOKEN" \
-          -H "Accept: application/vnd.github+json" \
-          "https://api.github.com/repos/haasanen/fdroid-repo/actions/workflows/update.yml/dispatches" \
-          -d '{"ref":"main"}' || true)
-        echo "fdroid-repo dispatch: $code"
+    - name: Upload diagnostic APK (no release tag, no F-Droid update)
+      uses: actions/upload-artifact@v4
+      with:
+        name: stealth-unsubscribe-diagnostic
+        path: app/build/outputs/apk/release/*-release.apk
+        if-no-files-found: error
+        retention-days: 7

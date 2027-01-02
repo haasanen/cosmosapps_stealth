@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.Flow
 abstract class SubscriptionDao : BaseDao<Subscription> {
 
     @Query("DELETE FROM subscription WHERE name = :name AND profile_id = :profileId")
-    abstract suspend fun deleteFromNameAndProfile(name: String, profileId: Int)
+    abstract suspend fun deleteFromNameAndProfile(name: String, profileId: Int): Int
 
     @Query("DELETE FROM subscription WHERE profile_id = :profileId")
     abstract suspend fun deleteFromProfile(profileId: Int)

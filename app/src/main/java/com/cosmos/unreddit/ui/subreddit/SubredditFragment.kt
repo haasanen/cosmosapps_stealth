@@ -35,6 +35,7 @@ import com.cosmos.unreddit.ui.base.BaseFragment
 import com.cosmos.unreddit.ui.common.widget.PullToRefreshLayout
 import com.cosmos.unreddit.ui.common.widget.PullToRefreshView
 import com.cosmos.unreddit.ui.loadstate.NetworkLoadStateAdapter
+import com.cosmos.unreddit.ui.postlist.FeedDebug
 import com.cosmos.unreddit.ui.postlist.PostListAdapter
 import com.cosmos.unreddit.ui.postmenu.PostMenuFragment
 import com.cosmos.unreddit.ui.sort.SortFragment
@@ -162,7 +163,15 @@ class SubredditFragment : BaseFragment(), PopupMenu.OnMenuItemClickListener,
         initRecyclerView()
         initDrawer()
         bindViewModel()
-        bindingAbout.subredditSubscribeButton.setOnClickListener { toggleSubscription() }
+        bindingAbout.subredditSubscribeButton.setOnClickListener {
+            FeedDebug.log("TEMP_UNSUBSCRIBE_DIAG click subreddit=${viewModel.subreddit.value} enabled=${bindingAbout.subredditSubscribeButton.isEnabled} text=${bindingAbout.subredditSubscribeButton.text} subscribed=${viewModel.isSubscribed.value}")
+            android.widget.Toast.makeText(
+                requireContext(),
+                "TEMP unsubscribe diag: ${viewModel.subreddit.value}; subscribed=${viewModel.isSubscribed.value}",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            toggleSubscription()
+        }
         bindingContent.loadingState.infoRetry.setActionClickListener { retry() }
 
         viewModel.contentLayoutProgress?.let { bindingContent.layoutRoot.progress = it }
@@ -440,6 +449,7 @@ class SubredditFragment : BaseFragment(), PopupMenu.OnMenuItemClickListener,
     }
 
     private fun toggleSubscription() {
+        FeedDebug.log("TEMP_UNSUBSCRIBE_DIAG fragment-toggle reachable=${viewModel.isSubredditReachable} enabled=${bindingAbout.subredditSubscribeButton.isEnabled}")
         if (!viewModel.isSubredditReachable) {
             isSubscribeEnabled = false
         }
